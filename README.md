@@ -8,9 +8,21 @@
 
 **PageDesk is built for Android tablets.** It brings a desktop-style writing workflow to large screens, with offline editing and a focus on preserving Microsoft Word layout and DOCX pagination.
 
+![PageDesk tablet editor showing the ribbon, live ruler, formatted Sample document, scrollbar and status bar](docs/images/tablet-editor-light.png)
+
 On a tablet, the Home screen puts a navigation rail, folders and recent documents side by side. In the editor, the ribbon keeps formatting tools in reach, the live ruler and optional gridlines help you align content, and a persistent status bar shows page, section and word counts alongside zoom controls. On phones, PageDesk switches to a compact layout.
 
 PageDesk is the word processor in Desk Suite. Its Kotlin and Jetpack Compose interface works with a Rust engine that lays out and renders documents on your device.
+
+## Tablet views
+
+| Tablet Home & Pinned Folders | Dark Page Mode & Scrollbar |
+| :---: | :---: |
+| ![PageDesk tablet Home screen with navigation rail, quick actions, folder pinning and recent documents](docs/images/tablet-home.png) | ![PageDesk tablet editor in Dark Page mode with the View ribbon and floating page badge](docs/images/tablet-editor-dark.png) |
+
+| Section & Page Numbering |
+| :---: |
+| ![PageDesk Page Number Format dialog showing document pages, section breaks, position and numbering options](docs/images/tablet-page-numbers.png) |
 
 ## Working with documents
 
