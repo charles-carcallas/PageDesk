@@ -91,6 +91,8 @@ pub struct DocumentInfo {
     pub can_redo: bool,
     pub undo_label: Option<String>,
     pub redo_label: Option<String>,
+    /// Live total word count (body + text boxes + footnotes/endnotes) for the tablet status bar.
+    pub word_count: u32,
 }
 
 /// A picture of a page or part of one: premultiplied sRGB RGBA, 8 bits a channel, rows top to
@@ -263,11 +265,15 @@ pub struct FormatState {
     /// The caret paragraph's line spacing as the palette writes it: a multiple (`1.08`), or
     /// `At least 12 pt` / `Exactly 12 pt`.
     pub line_spacing: String,
-    /// Space before and after the caret paragraph, and its first-line indent (negative when
-    /// hanging), in points.
+    /// Space before and after the caret paragraph, and its indents (left, right, and first-line,
+    /// negative when hanging), in points.
     pub space_before: f32,
     pub space_after: f32,
     pub first_line: f32,
+    pub indent_left: f32,
+    pub indent_right: f32,
+    /// Whether non-printing formatting marks (`¶`, spaces, breaks) are shown.
+    pub show_marks: bool,
     /// The caret is in a table cell (the Table tab shows).
     pub in_table: bool,
     /// The selected object, when one is: `picture`, `chart`, `smartArt`, `graphic` (another
@@ -285,6 +291,55 @@ pub struct FormatState {
     pub cell_valign: Option<String>,
     /// A footnote's or endnote's mark at the caret (`footnote`, `endnote`): Go to Note.
     pub note_here: Option<String>,
+}
+
+/// One document section's page range and page-numbering configuration.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct SectionSummary {
+    pub index: u32,
+    /// 1-based physical page numbers spanned by this section.
+    pub start_page: u32,
+    pub end_page: u32,
+    /// Different First Page (`<w:titlePg/>`): suppresses/separates page 1 of this section.
+    pub title_page: bool,
+    /// OOXML number format: `decimal`, `lowerRoman`, `upperRoman`, `lowerLetter`, `upperLetter`.
+    pub page_num_format: String,
+    /// Explicit restart number (`Some(n)`), or `None` to continue from the previous section.
+    pub page_num_start: Option<u32>,
+    /// Whether this section owns its own header/footer (false = Link to Previous).
+    pub has_own_header: bool,
+    pub has_own_footer: bool,
+    /// Whether this section's default header or footer displays a `PAGE` field.
+    pub show_numbers: bool,
+    /// Effective placement (`topLeft`, `topCenter`, `topRight`, `bottomLeft`, `bottomCenter`, `bottomRight`, or `none`).
+    pub position: String,
+    /// Whether this section formats numbers as `Page X of Y` (includes `NUMPAGES`).
+    pub include_page_count: bool,
+}
+
+/// Live per-page numbering preview computed from the engine's real layout.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct PageNumberPreview {
+    /// 1-based physical page index.
+    pub physical_page: u32,
+    pub section_index: u32,
+    /// Numeric count assigned to this page after section restarts.
+    pub count_number: u32,
+    /// Formatted label according to its section's number format (`i`, `ii`, `1`, `2`, `A`, …).
+    pub formatted_label: String,
+    /// True when this page is the first page of a section with Different First Page hiding the number.
+    pub hidden_by_first_page: bool,
+    /// Exact number actually printed on this page (empty string when hidden or disabled).
+    pub shown_label: String,
+}
+
+/// Complete live multi-section view for the Page Number & Section Manager.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct DocumentSectionsView {
+    pub sections: Vec<SectionSummary>,
+    pub pages: Vec<PageNumberPreview>,
+    /// Dominant placement across numbered sections (`topRight`, `topCenter`, `bottomRight`, `bottomCenter`, `none`).
+    pub placement: String,
 }
 
 /// The engine's version (the workspace's), for the About screen.
@@ -1313,6 +1368,9 @@ impl MobileSession {
             space_before: rp.as_ref().map_or(0.0, |r| r.space_before),
             space_after: rp.as_ref().map_or(0.0, |r| r.space_after),
             first_line: rp.as_ref().map_or(0.0, |r| r.indent_first),
+            indent_left: rp.as_ref().map_or(0.0, |r| r.indent_left),
+            indent_right: rp.as_ref().map_or(0.0, |r| r.indent_right),
+            show_marks: s.view.marks,
             in_table: s.sel.focus.path.0.len() >= 4,
             object: wordcraft_engine::cmd::objects::object_selection(&s).map(|(_, o)| {
                 use wordcraft_engine::doc::graphic::GraphicKind;
@@ -1357,6 +1415,219 @@ impl MobileSession {
                 })
             }),
         }
+    }
+
+    /// The document's sections and live per-page numbering preview across every laid-out page.
+    pub fn document_sections(&self) -> DocumentSectionsView {
+        let mut s = self.lock();
+        build_sections_view(&mut s)
+    }
+
+    /// Update one section's numbering format, restart number (`None` = continue), Different First
+    /// Page, visibility (`show_numbers`), placement (`topLeft|topCenter|topRight|bottomLeft|
+    /// bottomCenter|bottomRight|none`), and `include_page_count` (`Page X of Y`). Automatically
+    /// unlinks this section's header/footer so earlier and later sections stay independent.
+    pub fn update_section_numbering(
+        &self,
+        section_index: u32,
+        format: String,
+        start: Option<u32>,
+        title_page: bool,
+        show_numbers: bool,
+        position: String,
+        include_page_count: bool,
+    ) -> Result<DocumentSectionsView, MobileError> {
+        let mut s = self.lock();
+        let idx = section_index as usize;
+        let count = s.doc.sections().len();
+        if idx >= count {
+            return Err(MobileError::Command(format!("No section {}", section_index + 1)));
+        }
+        s.checkpoint("Page Numbering");
+        apply_section_numbering(&mut s.doc, idx, &format, start, title_page, show_numbers, &position, include_page_count)?;
+        s.touch();
+        s.relayout();
+        Ok(build_sections_view(&mut s))
+    }
+
+    /// Move page number placement (`topLeft|topCenter|topRight|bottomLeft|bottomCenter|bottomRight|none`)
+    /// and optional `include_page_count` across all sections: `"none"` hides numbers on every section;
+    /// any other placement enables numbers at that spot on every section that currently shows numbers
+    /// (or on all sections when none currently show numbers).
+    pub fn set_page_number_placement(&self, position: String, include_page_count: Option<bool>) -> Result<DocumentSectionsView, MobileError> {
+        let mut s = self.lock();
+        let current = build_sections_view(&mut s);
+        let any_shown = current.sections.iter().any(|sec| sec.show_numbers);
+        let hide_all = position == "none";
+        s.checkpoint("Page Number Placement");
+        for sec in &current.sections {
+            let show = !hide_all && (sec.show_numbers || !any_shown);
+            let with_count = include_page_count.unwrap_or(sec.include_page_count);
+            apply_section_numbering(
+                &mut s.doc,
+                sec.index as usize,
+                &sec.page_num_format,
+                sec.page_num_start,
+                sec.title_page,
+                show,
+                &position,
+                with_count,
+            )?;
+        }
+        s.touch();
+        s.relayout();
+        Ok(build_sections_view(&mut s))
+    }
+
+    /// Insert a real Next-Page section break right before 1-based `physical_page`, unlinking the
+    /// new section's headers and footers from the previous section so both sections can be
+    /// numbered independently without accidentally overwriting each other.
+    pub fn split_section_before_page(&self, physical_page: u32) -> Result<DocumentSectionsView, MobileError> {
+        let mut s = self.lock();
+        let layout = s.layout();
+        let page_idx = physical_page.checked_sub(1).map(|n| n as usize).ok_or(MobileError::NoPage(physical_page))?;
+        let page = layout.pages.get(page_idx).ok_or(MobileError::NoPage(physical_page))?;
+        if page_idx == 0 {
+            return Err(MobileError::Command("Cannot split before page 1.".into()));
+        }
+        if let Some(prev) = layout.pages.get(page_idx - 1)
+            && prev.section != page.section
+        {
+            return Ok(build_sections_view(&mut s));
+        }
+
+        // Find the exact body paragraph & byte offset starting this page.
+        let mut boundary: Option<(usize, usize)> = None;
+        for item in &page.items {
+            if let wordcraft_engine::layout::Placed::Lines { story, path, para, l0, .. } = item
+                && *story == wordcraft_engine::doc::StoryRef::Body
+                && path.depth() == 0
+                && let Some(blk) = path.0.first().copied()
+            {
+                let off = para.lines.get(*l0).map_or(0, |l| l.start);
+                boundary = Some((blk as usize, off));
+                break;
+            }
+        }
+        let (block_idx, mut byte_off) = boundary.unwrap_or((page.first_block, 0));
+
+        // Capture the existing section's properties before mutating the document.
+        let prev_sec_idx = page.section;
+        let orig_props = s
+            .doc
+            .sections()
+            .get(prev_sec_idx)
+            .map(|(_, sp)| (*sp).clone())
+            .unwrap_or_default();
+
+        s.checkpoint("Split Section");
+
+        // Ensure later sections keep their own properties if they inherited from `prev_sec_idx`.
+        let mut prev_props = orig_props.clone();
+        let mut next_props = orig_props;
+        next_props.start = wordcraft_engine::doc::section::SectionStart::NextPage;
+
+        // Unlink the new section's headers and footers by cloning any active/inherited parts.
+        let eff_headers = effective_header_set(&s.doc, prev_sec_idx, false);
+        let eff_footers = effective_header_set(&s.doc, prev_sec_idx, true);
+        next_props.headers = clone_header_set(&mut s.doc, eff_headers, wordcraft_engine::doc::PartKind::Header);
+        next_props.footers = clone_header_set(&mut s.doc, eff_footers, wordcraft_engine::doc::PartKind::Footer);
+        // Also ensure Section 1 keeps explicit references if it inherited them.
+        if prev_props.headers.default.is_none() {
+            prev_props.headers.default = eff_headers.default;
+        }
+        if prev_props.footers.default.is_none() {
+            prev_props.footers.default = eff_footers.default;
+        }
+
+        let new_section_block = if byte_off > 0 {
+            let pos_path = wordcraft_engine::doc::Path::top(block_idx);
+            if let Ok(p) = s.doc.para_mut(wordcraft_engine::doc::StoryRef::Body, &pos_path) {
+                // If the page started right after a manual page break (`\u{000C}`), remove it so
+                // replacing it with a Next-Page section break does not add an extra blank page.
+                if byte_off > 0 && p.text.as_bytes().get(byte_off - 1) == Some(&0x0C) {
+                    let _ = p.delete(byte_off - 1, byte_off);
+                    byte_off -= 1;
+                }
+            }
+            let at = Pos::body(block_idx, byte_off);
+            let after = s.doc.split_paragraph(&at).map_err(|e| MobileError::Command(e.to_string()))?;
+            if let Ok(p) = s.doc.para_mut(wordcraft_engine::doc::StoryRef::Body, &at.path) {
+                p.section = Some(Box::new(prev_props));
+            }
+            after.path.0.first().copied().unwrap_or((block_idx + 1) as u32) as usize
+        } else if block_idx > 0 {
+            let prev_block = block_idx - 1;
+            let prev_is_para = matches!(s.doc.body.get(prev_block).map(|b| &**b), Some(wordcraft_engine::doc::Block::Para(_)));
+            if prev_is_para {
+                if let Ok(p) = s.doc.para_mut(wordcraft_engine::doc::StoryRef::Body, &wordcraft_engine::doc::Path::top(prev_block)) {
+                    // Strip trailing manual page break so page count stays identical.
+                    while p.text.ends_with('\u{000C}') {
+                        let len = p.text.len();
+                        let _ = p.delete(len - 1, len);
+                    }
+                    p.section = Some(Box::new(prev_props));
+                }
+                block_idx
+            } else {
+                // Previous block is a Table: insert a section-ending paragraph before `block_idx`.
+                let mut sep = wordcraft_engine::doc::Paragraph::new();
+                sep.section = Some(Box::new(prev_props));
+                s.doc.body.insert(block_idx, wordcraft_engine::doc::para_block(sep));
+                block_idx + 1
+            }
+        } else {
+            // Fallback if layout reported block 0 with offset 0: split at end of block 0.
+            let len = s.doc.para(wordcraft_engine::doc::StoryRef::Body, &wordcraft_engine::doc::Path::top(0)).map_or(0, |p| p.text.len());
+            let at = Pos::body(0, len);
+            let after = s.doc.split_paragraph(&at).map_err(|e| MobileError::Command(e.to_string()))?;
+            if let Ok(p) = s.doc.para_mut(wordcraft_engine::doc::StoryRef::Body, &at.path) {
+                p.section = Some(Box::new(prev_props));
+            }
+            after.path.0.first().copied().unwrap_or(1) as usize
+        };
+
+        *s.doc.section_mut(new_section_block) = next_props;
+        s.clamp_selection();
+        s.touch();
+        s.relayout();
+        Ok(build_sections_view(&mut s))
+    }
+
+    /// Remove the section break that starts `section_index` (`>= 1`), merging it back into the
+    /// preceding section while keeping the page break intact if it was a Next-Page break.
+    pub fn merge_section_with_previous(&self, section_index: u32) -> Result<DocumentSectionsView, MobileError> {
+        let mut s = self.lock();
+        let idx = section_index as usize;
+        let snapshot: Vec<(usize, wordcraft_engine::doc::section::SectionProps)> =
+            s.doc.sections().into_iter().map(|(end, sp)| (end, sp.clone())).collect();
+        if idx == 0 || idx >= snapshot.len() {
+            return Err(MobileError::Command(format!("Section {} cannot be merged.", section_index + 1)));
+        }
+        let (prev_end, prev_props) = snapshot.get(idx - 1).cloned().ok_or_else(|| MobileError::Command("Invalid section.".into()))?;
+        let (cur_end, cur_props) = snapshot.get(idx).cloned().ok_or_else(|| MobileError::Command("Invalid section.".into()))?;
+
+        s.checkpoint("Merge Sections");
+
+        // Keep the preceding section's properties for the merged section.
+        *s.doc.section_mut(cur_end) = prev_props;
+        if let Ok(p) = s.doc.para_mut(wordcraft_engine::doc::StoryRef::Body, &wordcraft_engine::doc::Path::top(prev_end)) {
+            p.section = None;
+            if matches!(
+                cur_props.start,
+                wordcraft_engine::doc::section::SectionStart::NextPage
+                    | wordcraft_engine::doc::section::SectionStart::EvenPage
+                    | wordcraft_engine::doc::section::SectionStart::OddPage
+            ) && !p.text.ends_with('\u{000C}')
+            {
+                let end_off = p.text.len();
+                let _ = p.insert_text(end_off, "\u{000C}", &wordcraft_engine::doc::props::CharProps::default());
+            }
+        }
+        s.clamp_selection();
+        s.touch();
+        s.relayout();
+        Ok(build_sections_view(&mut s))
     }
 
     /// The page setup of the section the caret is in.
@@ -1552,12 +1823,13 @@ impl MobileSession {
     }
 }
 
-/// The document's revision, with the proofing choices that change what is drawn without an edit
-/// (spelling marks, grammar marks).
+/// The document's revision, with the view/proofing choices that change what is drawn without an edit
+/// (spelling marks, grammar marks, formatting marks `¶`, table gridlines, header/footer focus).
 fn drawn_revision(s: &Session) -> u64 {
     use std::hash::{Hash, Hasher};
+    let in_hf = matches!(story_name(s), "header" | "footer");
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (s.rev(), s.view.proofing, s.prefs.mark_grammar).hash(&mut h);
+    (s.rev(), s.view.proofing, s.prefs.mark_grammar, s.view.marks, s.view.table_gridlines, in_hf).hash(&mut h);
     h.finish()
 }
 
@@ -1573,6 +1845,7 @@ fn info(s: &mut Session) -> DocumentInfo {
         can_redo: s.can_redo(),
         undo_label: s.undo_label().map(str::to_string),
         redo_label: s.redo_label().map(str::to_string),
+        word_count: u32::try_from(s.doc.word_count_including_notes()).unwrap_or(u32::MAX),
     }
 }
 
@@ -1699,8 +1972,11 @@ const MOBILE_PAD_PT: f32 = 5.0;
 
 fn render_options(s: &Session) -> RenderOptions {
     let mut opts = RenderOptions::default();
+    let in_hf = matches!(story_name(s), "header" | "footer");
     opts.display.marks = s.view.marks;
     opts.display.always = s.prefs.marks;
+    opts.display.dim_header = !in_hf;
+    opts.display.dim_body = in_hf;
     opts.display.placeholders = true;
     opts.display.markup = s.view.show_markup;
     opts.display.simple_markup = s.view.markup_view == wordcraft_engine::MarkupView::Simple;
@@ -1845,4 +2121,380 @@ fn first_utf16(s: &str, units: usize) -> String {
         end = i + c.len_utf8();
     }
     s.get(..end).unwrap_or_default().to_string()
+}
+
+/// Resolve section `si`'s effective header or footer slots using Word's Link-to-Previous rule.
+fn effective_header_set(doc: &Document, si: usize, footer: bool) -> wordcraft_engine::doc::section::HeaderSet {
+    let sections = doc.sections();
+    let mut set = sections.get(si).map(|(_, sp)| if footer { sp.footers } else { sp.headers }).unwrap_or_default();
+    for (_, sp) in sections.iter().take(si).rev() {
+        if set.default.is_some() && set.first.is_some() && set.even.is_some() {
+            break;
+        }
+        let prev = if footer { sp.footers } else { sp.headers };
+        set.default = set.default.or(prev.default);
+        set.first = set.first.or(prev.first);
+        set.even = set.even.or(prev.even);
+    }
+    set
+}
+
+/// Deep-clone any referenced header/footer parts in `set` into fresh part IDs so a section owns
+/// independent headers/footers (unlinked from earlier sections).
+fn clone_header_set(
+    doc: &mut Document,
+    set: wordcraft_engine::doc::section::HeaderSet,
+    kind: wordcraft_engine::doc::PartKind,
+) -> wordcraft_engine::doc::section::HeaderSet {
+    let mut clone_slot = |slot: Option<u32>| -> Option<u32> {
+        let id = slot?;
+        let blocks = doc.parts.get(&id)?.blocks.clone();
+        Some(doc.add_part(kind, blocks))
+    };
+    wordcraft_engine::doc::section::HeaderSet {
+        default: clone_slot(set.default),
+        first: clone_slot(set.first),
+        even: clone_slot(set.even),
+    }
+}
+
+fn is_page_field(obj: Option<&wordcraft_engine::doc::para::InlineObject>) -> bool {
+    match obj {
+        Some(wordcraft_engine::doc::para::InlineObject::Field { instr, .. }) => {
+            let word = instr.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
+            matches!(word.as_str(), "PAGE" | "NUMPAGES" | "SECTIONPAGES")
+        }
+        _ => false,
+    }
+}
+
+fn part_has_page_field(doc: &Document, part_id: Option<u32>) -> bool {
+    let Some(id) = part_id else { return false };
+    let story = wordcraft_engine::doc::StoryRef::Part(id);
+    doc.para_paths(story).iter().any(|path| {
+        doc.para(story, path)
+            .is_some_and(|p| p.object_offsets().into_iter().any(|o| is_page_field(p.object_at(o))))
+    })
+}
+
+fn part_has_numpages_field(doc: &Document, part_id: Option<u32>) -> bool {
+    let Some(id) = part_id else { return false };
+    let story = wordcraft_engine::doc::StoryRef::Part(id);
+    doc.para_paths(story).iter().any(|path| {
+        doc.para(story, path).is_some_and(|p| {
+            p.object_offsets().into_iter().any(|o| match p.object_at(o) {
+                Some(wordcraft_engine::doc::para::InlineObject::Field { instr, .. }) => {
+                    let word = instr.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
+                    matches!(word.as_str(), "NUMPAGES" | "SECTIONPAGES")
+                }
+                _ => false,
+            })
+        })
+    })
+}
+
+fn part_page_align(doc: &Document, part_id: Option<u32>) -> &'static str {
+    let Some(id) = part_id else { return "Right" };
+    let story = wordcraft_engine::doc::StoryRef::Part(id);
+    for path in doc.para_paths(story) {
+        if let Some(p) = doc.para(story, &path)
+            && p.object_offsets().into_iter().any(|o| is_page_field(p.object_at(o)))
+        {
+            return match p.props.align {
+                Some(wordcraft_engine::doc::props::Align::Left) => "Left",
+                Some(wordcraft_engine::doc::props::Align::Center) => "Center",
+                _ => "Right",
+            };
+        }
+    }
+    "Right"
+}
+
+fn strip_page_fields_in_part(doc: &mut Document, part_id: u32) {
+    let story = wordcraft_engine::doc::StoryRef::Part(part_id);
+    let paths = doc.para_paths(story);
+    let obj_len = wordcraft_engine::doc::para::OBJ.len_utf8();
+    for path in paths {
+        let fields: Vec<usize> = doc
+            .para(story, &path)
+            .map(|p| p.object_offsets().into_iter().filter(|o| is_page_field(p.object_at(*o))).collect())
+            .unwrap_or_default();
+        if fields.is_empty() {
+            continue;
+        }
+        if let Ok(para) = doc.para_mut(story, &path) {
+            for off in fields.into_iter().rev() {
+                let _ = para.delete(off, off + obj_len);
+            }
+            let rest: Vec<&str> = para.text.split_whitespace().collect();
+            if para.objects.is_empty() && (rest.is_empty() || rest == ["Page", "of"]) {
+                let n = para.text.len();
+                let _ = para.delete(0, n);
+            }
+            para.touch();
+        }
+    }
+}
+
+/// Ensure section `si` owns an unshared default header/footer part (cloning if inherited or shared
+/// with another section, or creating a fresh styled empty part if none exists).
+fn ensure_own_default_hf(doc: &mut Document, si: usize, footer: bool) -> Result<u32, MobileError> {
+    let snapshot: Vec<(usize, wordcraft_engine::doc::section::HeaderSet)> = doc
+        .sections()
+        .into_iter()
+        .map(|(end, sp)| (end, if footer { sp.footers } else { sp.headers }))
+        .collect();
+    let (end_block, own_set) = snapshot.get(si).copied().ok_or_else(|| MobileError::Command("Invalid section.".into()))?;
+    let eff = effective_header_set(doc, si, footer);
+    let shared = own_set.default.is_some_and(|id| {
+        snapshot.iter().enumerate().any(|(other_idx, (_, s))| other_idx != si && s.default == Some(id))
+    });
+    if let Some(id) = own_set.default
+        && !shared
+        && doc.parts.contains_key(&id)
+    {
+        return Ok(id);
+    }
+    let kind = if footer { wordcraft_engine::doc::PartKind::Footer } else { wordcraft_engine::doc::PartKind::Header };
+    let style = if footer { "Footer" } else { "Header" };
+    let blocks = eff
+        .default
+        .and_then(|id| doc.parts.get(&id))
+        .map(|p| p.blocks.clone())
+        .unwrap_or_else(|| vec![wordcraft_engine::doc::para_block(wordcraft_engine::doc::Paragraph::new().styled(style))]);
+    let new_id = doc.add_part(kind, blocks);
+    let sec = doc.section_mut(end_block);
+    if footer {
+        sec.footers.default = Some(new_id);
+    } else {
+        sec.headers.default = Some(new_id);
+    }
+    Ok(new_id)
+}
+
+/// Ensure section `si`'s `first` slot does not inherit a page number from an earlier section when
+/// `Different First Page` is active.
+fn ensure_clean_first_hf(doc: &mut Document, si: usize, footer: bool) {
+    let eff = effective_header_set(doc, si, footer);
+    let Some(first_id) = eff.first else { return };
+    if !part_has_page_field(doc, Some(first_id)) {
+        return;
+    }
+    let end_block = match doc.sections().get(si) {
+        Some((end, _)) => *end,
+        None => return,
+    };
+    let kind = if footer { wordcraft_engine::doc::PartKind::Footer } else { wordcraft_engine::doc::PartKind::Header };
+    let style = if footer { "Footer" } else { "Header" };
+    let empty_id = doc.add_part(kind, vec![wordcraft_engine::doc::para_block(wordcraft_engine::doc::Paragraph::new().styled(style))]);
+    let sec = doc.section_mut(end_block);
+    if footer {
+        sec.footers.first = Some(empty_id);
+    } else {
+        sec.headers.first = Some(empty_id);
+    }
+}
+
+fn write_page_number_part(
+    doc: &mut Document,
+    part_id: u32,
+    footer: bool,
+    align: wordcraft_engine::doc::props::Align,
+    include_page_count: bool,
+) -> Result<(), MobileError> {
+    use wordcraft_engine::doc::para::InlineObject;
+    use wordcraft_engine::doc::props::{CharProps, TabAlign, TabStop};
+    let style = if footer { "Footer" } else { "Header" };
+    let mut para = wordcraft_engine::doc::Paragraph::new().styled(style);
+    para.props.align = Some(align);
+    para.props.tabs = Some(vec![TabStop { pos: 0.0, align: TabAlign::Clear, leader: Default::default() }]);
+    let field = InlineObject::Field {
+        instr: "PAGE".into(),
+        result: "1".into(),
+        locked: false,
+        dirty: false,
+        code: false,
+        form: String::new(),
+    };
+    if include_page_count {
+        para.insert_text(0, "Page  of ", &CharProps::default()).map_err(|e| MobileError::Command(e.to_string()))?;
+        para.insert_object(5, field, &CharProps::default()).map_err(|e| MobileError::Command(e.to_string()))?;
+        let end = para.len();
+        para.insert_object(
+            end,
+            InlineObject::Field {
+                instr: "NUMPAGES".into(),
+                result: "1".into(),
+                locked: false,
+                dirty: false,
+                code: false,
+                form: String::new(),
+            },
+            &CharProps::default(),
+        )
+        .map_err(|e| MobileError::Command(e.to_string()))?;
+    } else {
+        para.insert_object(0, field, &CharProps::default()).map_err(|e| MobileError::Command(e.to_string()))?;
+    }
+    doc.set_story(wordcraft_engine::doc::StoryRef::Part(part_id), vec![wordcraft_engine::doc::para_block(para)])
+        .map_err(|e| MobileError::Command(e.to_string()))?;
+    Ok(())
+}
+
+fn apply_section_numbering(
+    doc: &mut Document,
+    si: usize,
+    format: &str,
+    start: Option<u32>,
+    title_page: bool,
+    show_numbers: bool,
+    position: &str,
+    include_page_count: bool,
+) -> Result<(), MobileError> {
+    let sections_meta: Vec<usize> = doc.sections().into_iter().map(|(end, _)| end).collect();
+    let end_block = *sections_meta.get(si).ok_or_else(|| MobileError::Command("Invalid section.".into()))?;
+
+    // Before changing section `si`, unlink section `si + 1` if it currently inherits from `si`
+    // so changing section `si` never unexpectedly mutates the following section.
+    if si + 1 < sections_meta.len() {
+        let next_end = sections_meta[si + 1];
+        let next_has_h = doc.sections().get(si + 1).is_some_and(|(_, sp)| sp.headers.default.is_some());
+        let next_has_f = doc.sections().get(si + 1).is_some_and(|(_, sp)| sp.footers.default.is_some());
+        if !next_has_h {
+            let eff_h = effective_header_set(doc, si + 1, false);
+            if eff_h.default.is_some() {
+                let cloned = clone_header_set(doc, eff_h, wordcraft_engine::doc::PartKind::Header);
+                doc.section_mut(next_end).headers.default = cloned.default;
+            }
+        }
+        if !next_has_f {
+            let eff_f = effective_header_set(doc, si + 1, true);
+            if eff_f.default.is_some() {
+                let cloned = clone_header_set(doc, eff_f, wordcraft_engine::doc::PartKind::Footer);
+                doc.section_mut(next_end).footers.default = cloned.default;
+            }
+        }
+    }
+
+    {
+        let sec = doc.section_mut(end_block);
+        sec.page_num_format = wordcraft_engine::doc::section::NumFormat::from_ooxml(format);
+        sec.page_num_start = start.map(|n| n.min(100_000));
+        sec.title_page = title_page;
+    }
+
+    let enabled = show_numbers && position != "none";
+    if enabled {
+        let footer = position.starts_with("bottom");
+        let align = match position {
+            "topLeft" | "bottomLeft" => wordcraft_engine::doc::props::Align::Left,
+            "topCenter" | "bottomCenter" => wordcraft_engine::doc::props::Align::Center,
+            _ => wordcraft_engine::doc::props::Align::Right,
+        };
+        let target_id = ensure_own_default_hf(doc, si, footer)?;
+        write_page_number_part(doc, target_id, footer, align, include_page_count)?;
+
+        // Clear any PAGE field from the opposite side (header vs footer) so numbers don't double up.
+        let opp_eff = effective_header_set(doc, si, !footer);
+        if part_has_page_field(doc, opp_eff.default) {
+            let opp_id = ensure_own_default_hf(doc, si, !footer)?;
+            strip_page_fields_in_part(doc, opp_id);
+        }
+        if title_page {
+            ensure_clean_first_hf(doc, si, footer);
+        }
+    } else {
+        for footer in [false, true] {
+            let eff = effective_header_set(doc, si, footer);
+            if part_has_page_field(doc, eff.default) {
+                let id = ensure_own_default_hf(doc, si, footer)?;
+                strip_page_fields_in_part(doc, id);
+            }
+            if part_has_page_field(doc, eff.first) {
+                ensure_clean_first_hf(doc, si, footer);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_sections_view(s: &mut Session) -> DocumentSectionsView {
+    let layout = s.layout();
+    let sections_ref = s.doc.sections();
+    let mut section_summaries = Vec::with_capacity(sections_ref.len());
+    let mut dominant_placement: Option<String> = None;
+
+    for (si, (_, sp)) in sections_ref.iter().enumerate() {
+        let mut start_page: Option<u32> = None;
+        let mut end_page: Option<u32> = None;
+        for (pi, p) in layout.pages.iter().enumerate() {
+            if p.section == si {
+                let phys = (pi + 1) as u32;
+                if start_page.is_none() {
+                    start_page = Some(phys);
+                }
+                end_page = Some(phys);
+            }
+        }
+        let eff_h = effective_header_set(&s.doc, si, false);
+        let eff_f = effective_header_set(&s.doc, si, true);
+        let h_has = part_has_page_field(&s.doc, eff_h.default);
+        let f_has = part_has_page_field(&s.doc, eff_f.default);
+        let position = if h_has {
+            format!("top{}", part_page_align(&s.doc, eff_h.default))
+        } else if f_has {
+            format!("bottom{}", part_page_align(&s.doc, eff_f.default))
+        } else {
+            "none".to_string()
+        };
+        let show_numbers = h_has || f_has;
+        let include_page_count = if h_has {
+            part_has_numpages_field(&s.doc, eff_h.default)
+        } else if f_has {
+            part_has_numpages_field(&s.doc, eff_f.default)
+        } else {
+            false
+        };
+        if show_numbers && dominant_placement.is_none() {
+            dominant_placement = Some(position.clone());
+        }
+        section_summaries.push(SectionSummary {
+            index: si as u32,
+            start_page: start_page.unwrap_or(1),
+            end_page: end_page.unwrap_or_else(|| start_page.unwrap_or(1)),
+            title_page: sp.title_page,
+            page_num_format: sp.page_num_format.ooxml().to_string(),
+            page_num_start: sp.page_num_start,
+            has_own_header: sp.headers.default.is_some(),
+            has_own_footer: sp.footers.default.is_some(),
+            show_numbers,
+            position,
+            include_page_count,
+        });
+    }
+
+    let mut page_previews = Vec::with_capacity(layout.pages.len());
+    for (pi, p) in layout.pages.iter().enumerate() {
+        let sp = sections_ref.get(p.section).map(|(_, sp)| *sp);
+        let formatted_label = sp.map_or_else(|| p.number.to_string(), |sec| sec.page_num_format.format(p.number));
+        let has_shown = part_has_page_field(&s.doc, p.header_story) || part_has_page_field(&s.doc, p.footer_story);
+        let title_page = sp.is_some_and(|sec| sec.title_page);
+        let sec_shows = section_summaries.get(p.section).is_some_and(|sec| sec.show_numbers);
+        let hidden_by_first_page =
+            title_page && p.hf_slot == wordcraft_engine::layout::HfSlot::First && !has_shown && sec_shows;
+        page_previews.push(PageNumberPreview {
+            physical_page: (pi + 1) as u32,
+            section_index: p.section as u32,
+            count_number: p.number,
+            formatted_label: formatted_label.clone(),
+            hidden_by_first_page,
+            shown_label: if has_shown { formatted_label } else { String::new() },
+        });
+    }
+
+    DocumentSectionsView {
+        sections: section_summaries,
+        pages: page_previews,
+        placement: dominant_placement.unwrap_or_else(|| "none".to_string()),
+    }
 }

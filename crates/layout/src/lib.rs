@@ -1456,6 +1456,9 @@ struct PageBuilder<'a> {
     /// The previous paragraph ended with a page break (its mark stayed with the break): the next
     /// paragraph, first on the new page, gets no space before (Word).
     after_break_mark: bool,
+    /// `after_break_mark` came from a standalone break-only paragraph (`<w:p><w:r><w:br w:type="page"/></w:r></w:p>`):
+    /// if the document ends right after it with no further content, Word does not emit a blank trailing page.
+    standalone_break_mark: bool,
     /// The next section starts on a new page: this section's closing mark, when empty, needs no
     /// room (Word leaves it on a full page rather than starting a page for it).
     next_starts_page: bool,
@@ -1884,6 +1887,7 @@ impl PageBuilder<'_> {
         self.behind.pop();
         self.number = self.number.saturating_sub(1);
         self.after_break_mark = false;
+        self.standalone_break_mark = false;
         // The page before was aligned when it was left: nothing on it moves again.
         self.page_items_start = self.pages.last().map_or(0, |p| p.items.len());
         true
@@ -2158,6 +2162,7 @@ fn layout_pass(
         orig_bottom: 0.0,
         prev: None,
         after_break_mark: false,
+        standalone_break_mark: false,
         next_starts_page: false,
         restart_at: None,
         excl: Vec::new(),
@@ -2326,6 +2331,11 @@ fn layout_pass(
             }
             place_endnotes(&mut ctx, &mut pb, here, block.saturating_sub(1));
         }
+    }
+    // A standalone trailing page-break paragraph right before the final section mark (`<w:sectPr>`)
+    // does not create a blank trailing page in Word when nothing follows it.
+    if !web && endnotes.is_empty() && pb.carry.is_empty() && pb.standalone_break_mark {
+        pb.take_back_break_page();
     }
     if pb.pages.is_empty() {
         pb.new_page(0, sect_ref.margin_top);
@@ -3313,6 +3323,7 @@ fn place_para_in_flow(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block:
     // ended with a page break, nor (from Word 2013's layout, compatibility mode 15) for a page
     // break before; a section break or, in older modes, a page break before keeps it.
     let after_break_mark = std::mem::take(&mut pb.after_break_mark);
+    pb.standalone_break_mark = false;
     if pb.at_top() && (after_break_mark || (broke_before && ctx.doc.settings.compat_mode >= 15)) {
         before = 0.0;
     } else if pb.at_top()
@@ -3358,18 +3369,22 @@ fn place_para_in_flow(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block:
     if pl.rp.before_auto && block == 0 {
         before = 0.0;
     }
-    pb.y += before;
-    let mut applied_before = before;
+    // Visible top paragraph border reserves its `w:space` above the first line so the border rule
+    // drawn at `y - top.space` sits below the preceding paragraph instead of overlapping it.
+    let top_border_space = pl.rp.borders.as_ref().and_then(|b| b.top.filter(|t| t.is_visible())).map_or(0.0, |t| t.space);
+    pb.y += before + top_border_space;
+    let mut applied_before = before + top_border_space;
     // Keep lines together: if it doesn't fit but would on an empty column, move it. Keep with
     // next alone moves a paragraph only when it would fit here by itself (Word for Windows): one
     // that doesn't breaks as usual, its last lines going over with the next paragraph.
-    if pl.rp.keep_lines || (pl.rp.keep_next && pb.y + pl.height <= pb.bottom + 0.01) {
-        let need = pl.height + if pl.rp.keep_next { next_first_line(ctx, block, width, 0) } else { 0.0 };
+    let pl_fit_h = pl.lines.first().zip(pl.lines.last()).map_or(pl.height, |(f, l)| l.top + l.fit_height - f.top);
+    if pl.rp.keep_lines || (pl.rp.keep_next && pb.y + pl_fit_h <= pb.bottom + 0.01) {
+        let need = if pl.rp.keep_next { pl.height + next_first_line(ctx, block, width, 0) } else { pl_fit_h };
         // (Against the whole column: balanced columns grow to hold it.)
-        if pb.y + need > pb.bottom && !pb.at_top() && need <= pb.uncapped_bottom() - pb.top {
+        if pb.y + need > pb.bottom + 0.01 && !pb.at_top() && need <= pb.uncapped_bottom() - pb.top {
             pb.advance(block, body_top);
-            pb.y += pl.rp.space_before.min(0.0);
-            applied_before = pl.rp.space_before.min(0.0);
+            pb.y += pl.rp.space_before.min(0.0) + top_border_space;
+            applied_before = pl.rp.space_before.min(0.0) + top_border_space;
         }
     }
     // A different top only matters when there is something to wrap around.
@@ -3476,26 +3491,28 @@ fn place_para_in_flow(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block:
                 - new_notes.iter().map(|n| n.h).sum::<f32>()
                 - if pb.notes.is_empty() && !new_notes.is_empty() { pb.seps.sep_h(false) } else { 0.0 }
                 - extra;
-            let bottom = pb.y + lead + (l.top + l.height - first.top);
+            let line_bottom = pb.y + lead + (l.top + l.height - first.top);
+            let fit_bottom = pb.y + lead + (l.top + l.fit_height - first.top);
             // On a page with footnotes the paragraph's last line keeps its space after clear of
             // the separator (Word): if the space doesn't fit, the line goes to the next page (and,
-            // with widow control, one more with it). Without notes the space after may run past
-            // the bottom margin as usual.
+            // with widow control, one more with it). Without notes, neither space_after nor the
+            // trailing multiple-line-spacing gap below the bottom line's descent pushes it to the
+            // next page (Word).
             let has_notes = !pb.notes.is_empty() || !new_notes.is_empty() || !line_notes.is_empty();
             let tail = if has_notes && l1 + 1 == n {
                 *after_on_page.get_or_insert_with(|| space_after_kept(ctx, block, &pl.rp, label.is_some()))
             } else {
                 0.0
             };
-            let over = bottom + tail > limit + 0.01;
+            let over = if has_notes { line_bottom + tail > limit + 0.01 } else { fit_bottom > limit + 0.01 };
             // Notes too long for the rest of the page continue on the next one: the line still
             // fits if the notes before its last one, and that one's first line, fit below it.
             // The notes then take the rest of the page.
-            let split = bottom > limit + 0.01
+            let split = line_bottom > limit + 0.01
                 && line_notes.split_last().is_some_and(|(last, others)| {
                     let before: f32 = pb.notes.iter().chain(&new_notes).chain(others).map(|n| n.h).sum();
                     let sep = pb.seps.sep_h(pb.notes.first().is_some_and(|n| n.cont));
-                    pb.body_floor().max(bottom) + sep + before + last.first_piece() + pb.seps.notice_h() <= pb.orig_bottom + 0.01
+                    pb.body_floor().max(line_bottom) + sep + before + last.first_piece() + pb.seps.notice_h() <= pb.orig_bottom + 0.01
                 });
             if over && l1 > l0 && !split {
                 break;
@@ -3639,14 +3656,15 @@ fn place_para_in_flow(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block:
         l0 = l1;
         // A paragraph that starts with a page break starts on the new page, its space before
         // there (Word).
-        let starts_with_break = l0 == 1
-            && pl.lines.first().is_some_and(|l| {
-                p.text.get(l.start..l.stop).is_some_and(|t| !t.is_empty() && t.chars().all(|c| c == wordcraft_doc::para::PAGE_BREAK))
-            });
+        let only_page_break_line = pl.lines.first().is_some_and(|l| {
+            p.text.get(l.start..l.stop).is_some_and(|t| !t.is_empty() && t.chars().all(|c| c == wordcraft_doc::para::PAGE_BREAK))
+        });
+        let starts_with_break = l0 == 1 && only_page_break_line;
         match forced_break {
             Some(LineEnd::PageBreak) if mark_with_break => {
                 pb.new_page(block, body_top);
                 pb.after_break_mark = true;
+                pb.standalone_break_mark = l0 == 2 && only_page_break_line;
             }
             Some(LineEnd::PageBreak) if starts_with_break && !pb.web => {
                 pb.new_page(block, body_top);
@@ -3679,16 +3697,26 @@ fn place_para_in_flow(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block:
     }
     // A mark that stayed with its page break keeps its space after on that page too: the next page
     // starts with the next paragraph (Word, compatibility modes 12 to 15).
+    // A visible bottom paragraph border sits `bottom.space` below the last line, so advance past it
+    // before applying space_after (matching Word).
+    let bot_border_space = if pb.after_break_mark {
+        0.0
+    } else {
+        pl.rp.borders.as_ref().and_then(|b| b.bottom.filter(|t| t.is_visible())).map_or(0.0, |t| t.space)
+    };
     let space_after = if pb.after_break_mark { 0.0 } else { pl.rp.space_after };
-    pb.y += space_after;
+    pb.y += bot_border_space + space_after;
     pb.prev = Some((pl.rp.style.clone(), pl.rp.contextual_spacing, space_after, pl.rp.after_auto, label.is_some()));
 }
 
 /// Whether `range` of `p`'s text holds nothing but zero-width markers (bookmarks, field and
-/// control boundaries…), or nothing at all: a line of them takes no room after a page break.
+/// control boundaries…) or floating object anchors (already placed on the paragraph's first page),
+/// or nothing at all: a line of them takes no room after a page break.
 fn only_markers(p: &Paragraph, range: std::ops::Range<usize>) -> bool {
     let Some(text) = p.text.get(range.clone()) else { return false };
-    text.char_indices().all(|(i, c)| c == wordcraft_doc::para::OBJ && p.object_at(range.start + i).is_some_and(InlineObject::is_marker))
+    text.char_indices().all(|(i, c)| {
+        c == wordcraft_doc::para::OBJ && p.object_at(range.start + i).is_some_and(|o| o.is_marker() || o.is_floating())
+    })
 }
 
 /// The outline of the body for an Outline view pass.
@@ -3823,12 +3851,13 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize) -> f32
                 // The room this one needs to start on the page with the kept paragraph before
                 // it (#966).
                 let to = |k: usize| match (pl.lines.first(), pl.lines.get(k)) {
-                    (Some(first), Some(last)) => last.top + last.height - first.top,
+                    (Some(first), Some(last)) => last.top + last.fit_height - first.top,
                     _ => 0.0,
                 };
+                let pl_fit_h = pl.lines.first().zip(pl.lines.last()).map_or(pl.height, |(f, l)| l.top + l.fit_height - f.top);
                 pl.rp.space_before
                     + if pl.rp.keep_lines {
-                        pl.height
+                        pl_fit_h
                     } else if pl.rp.widow_control && pl.lines.len() >= 2 {
                         to(1)
                     } else {

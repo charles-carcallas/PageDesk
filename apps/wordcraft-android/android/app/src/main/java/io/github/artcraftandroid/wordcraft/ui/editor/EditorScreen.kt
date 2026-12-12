@@ -2,7 +2,8 @@ package io.github.artcraftandroid.wordcraft.ui.editor
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
@@ -93,13 +94,19 @@ fun EditorScreen(vm: AppViewModel) {
     val info = vm.info ?: return
     val mobile = vm.viewMode == ViewMode.Mobile
     val density = LocalDensity.current.density
+    val isTablet = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 600
+    val inHeaderFooter = vm.format?.story == "header" || vm.format?.story == "footer"
+    LaunchedEffect(isTablet, info.documentId) {
+        vm.tabletMode = isTablet
+        if (isTablet) vm.enterTabletEditingIfNeeded()
+    }
     val viewport = remember(info.documentId, mobile) {
         if (mobile) {
             DocumentViewport(pad = io.github.artcraftandroid.wordcraft.ui.MOBILE_PAD_PT, gap = 0f, padTop = io.github.artcraftandroid.wordcraft.ui.MOBILE_TOP_PT)
         } else {
-            // the pages open at the zoom the document was saved at, as the reference opens them
+            // the pages open at the zoom the document was saved at, starting cleanly at the top of page 1
             // (100% is 160/72 dp a point, the scale of View › 100%)
-            DocumentViewport(pad = 5f, gap = 12f, startScale = vm.docZoom / 100f * density * 160f / 72f, startTop = vm.textTop, hundred = density * 160f / 72f)
+            DocumentViewport(pad = 5f, gap = 12f, startScale = vm.docZoom / 100f * density * 160f / 72f, startTop = 0f, hundred = density * 160f / 72f)
         }
     }
     var input by remember { mutableStateOf<EditorInputView?>(null) }
@@ -119,6 +126,8 @@ fun EditorScreen(vm: AppViewModel) {
 
     BackHandler {
         when {
+            vm.pageNumberDialogOpen -> vm.pageNumberDialogOpen = false
+            vm.wordCountDialogOpen -> vm.wordCountDialogOpen = false
             vm.overflowOpen -> vm.overflowOpen = false
             vm.reading -> vm.stopReadAloud()
             vm.linkPane -> vm.linkPane = false
@@ -136,7 +145,8 @@ fun EditorScreen(vm: AppViewModel) {
             vm.insertBar -> vm.insertBar = false
             vm.panels.isNotEmpty() -> vm.popPanel()
             vm.paletteOpen -> vm.closePalette()
-            vm.editing -> vm.stopEditing()
+            inHeaderFooter -> vm.command("insert.closeHeader")
+            !isTablet && vm.editing -> vm.stopEditing()
             else -> vm.close()
         }
     }
@@ -153,16 +163,17 @@ fun EditorScreen(vm: AppViewModel) {
             }
     }
 
-    // the pages follow the theme (the engine draws them dark)
+    // the pages follow the app theme unless the user explicitly toggled Dark/Light Page
     val dark = WordColors.dark
-    LaunchedEffect(dark, vm.lightBackground) { vm.setDarkPages(dark && !vm.lightBackground) }
+    val wantDarkPages = vm.effectiveDarkPages(dark)
+    LaunchedEffect(wantDarkPages) { vm.setDarkPages(wantDarkPages) }
     // the keyboard starts afresh when the caret moved other than by typing
     LaunchedEffect(vm.inputGeneration) { input?.restartInput() }
     // the app's own text fields (Alt Text, the link and comment panes) take the keyboard: the
     // document's input lets go of the focus meanwhile, or the keyboard would type into the page.
     // It comes first, so a palette closing with a keyboard request (its collapse button) has the
     // input focusable again before the request takes the focus.
-    val fieldOpen = vm.paletteOpen || vm.linkPane || vm.linkEdit != null || vm.commentPane
+    val fieldOpen = (!isTablet && vm.paletteOpen) || vm.linkPane || vm.linkEdit != null || vm.commentPane || vm.pageNumberDialogOpen || vm.wordCountDialogOpen || (isTablet && (vm.tellMeOpen || vm.findOpen || (vm.commentsOpen && vm.commentWriting)))
     LaunchedEffect(fieldOpen, input) {
         val v = input ?: return@LaunchedEffect
         v.isFocusable = !fieldOpen
@@ -171,7 +182,7 @@ fun EditorScreen(vm: AppViewModel) {
     }
     LaunchedEffect(vm.hideKeyboardRequests) { if (vm.hideKeyboardRequests > 0) input?.hideKeyboard() }
     LaunchedEffect(vm.keyboardRequests) { if (vm.keyboardRequests > 0 && vm.editing) input?.showKeyboard() }
-    LaunchedEffect(vm.paletteOpen, vm.editing) { if (vm.paletteOpen || !vm.editing) input?.hideKeyboard() }
+    LaunchedEffect(vm.paletteOpen, vm.editing, isTablet) { if ((!isTablet && vm.paletteOpen) || !vm.editing) input?.hideKeyboard() }
     LaunchedEffect(vm.editing, input) { if (!vm.editing) input?.textEditor = false }
     // closing the document: its keyboard goes with it
     val root = androidx.compose.ui.platform.LocalView.current
@@ -218,7 +229,7 @@ fun EditorScreen(vm: AppViewModel) {
         val r = vm.readingRects.firstOrNull() ?: return@LaunchedEffect
         if (!viewport.gesturing) viewport.reveal(r.page.toInt(), r.x, r.y, r.height, 48f * density)
     }
-    val toolbarOn = vm.editing && !vm.paletteOpen && !vm.findSettingsOpen && !vm.reading && !vm.commentsOpen && !vm.headingsOpen && !vm.checkOpen
+    val toolbarOn = !isTablet && vm.editing && !vm.paletteOpen && !vm.findSettingsOpen && !vm.reading && !vm.commentsOpen && !vm.headingsOpen && !vm.checkOpen
     // a finger scrolling towards the end hides the floating toolbar; scrolling back, a double tap,
     // a long press, a tap that brings the keyboard up or another view brings it back
     var toolbarAway by remember { mutableStateOf(false) }
@@ -245,12 +256,40 @@ fun EditorScreen(vm: AppViewModel) {
         cover.animateTo(0.5f, tween(500, easing = androidx.compose.animation.core.LinearEasing))
         cover.snapTo(0f)
     }
-    // keep the caret in view as it moves, and when the keyboard or the palette shrinks the pages'
-    // area (clear of the floating toolbar)
-    LaunchedEffect(vm.selection, docHeight) {
+    // Sync page geometry to the viewport before any caret reveal runs (so newly created pages exist).
+    LaunchedEffect(info.pages) { viewport.setPages(info.pages) }
+    var prevCaretPage by remember(info.documentId, mobile) { androidx.compose.runtime.mutableIntStateOf(-1) }
+    // Keep the caret in view ONLY on explicit caret interactions (tap, typing, navigation, editing),
+    // never on unrelated state updates or when the user manually scrolled elsewhere.
+    LaunchedEffect(vm.caretRevealTick) {
+        if (vm.caretRevealTick == 0) return@LaunchedEffect
         val c = vm.selection?.focus ?: return@LaunchedEffect
+        viewport.setPages(info.pages)
+        val pageIdx = c.page.toInt()
+        val forwardPageTransition = prevCaretPage >= 0 && pageIdx > prevCaretPage
+        prevCaretPage = pageIdx
         val below = if (toolbarOn) (48f + 2 * 16f) * density else 24f * density
-        if (!viewport.gesturing && vm.editing) viewport.reveal(c.page.toInt(), c.x, c.top, c.height, 24f * density, below)
+        if (!viewport.gesturing && vm.editing) {
+            viewport.reveal(pageIdx, c.x, c.top, c.height, 24f * density, below, preferTopOfPage = forwardPageTransition)
+        }
+    }
+    // When the keyboard or a bottom sheet SHRINKS the viewport, keep the caret above it only if the
+    // caret was already on screen (or just tapped/typed). Never snap back when the viewport grows
+    // (e.g. hiding the keyboard after scrolling down to another page).
+    var prevDocHeight by remember(info.documentId, mobile) { androidx.compose.runtime.mutableIntStateOf(0) }
+    LaunchedEffect(docHeight) {
+        val prev = prevDocHeight
+        prevDocHeight = docHeight
+        if (prev <= 0 || docHeight <= 0 || docHeight >= prev) return@LaunchedEffect
+        if (viewport.gesturing || !vm.editing) return@LaunchedEffect
+        val c = vm.selection?.focus ?: return@LaunchedEffect
+        val pageIdx = c.page.toInt()
+        val wasVisible = viewport.isCaretVisible(pageIdx, c.top, c.height, viewHeightPx = prev.toFloat())
+        val recentAction = android.os.SystemClock.uptimeMillis() - vm.lastCaretActionMs < 1200L
+        if (wasVisible || recentAction) {
+            val below = if (toolbarOn) (48f + 2 * 16f) * density else 24f * density
+            viewport.reveal(pageIdx, c.x, c.top, c.height, 24f * density, below, preferTopOfPage = false)
+        }
     }
     // Find's selected match shows in its own colour, not as the selection
     val find = vm.findView.takeIf { vm.findOpen }
@@ -276,241 +315,312 @@ fun EditorScreen(vm: AppViewModel) {
             val paletteHeight = min(PALETTE_HEIGHT, maxHeight * 0.4f)
             val landscape = maxWidth > maxHeight
             Column(Modifier.fillMaxSize()) {
-                // the Comments pane hides the bar, as the reference's does
-                if (!vm.editing && !vm.findSettingsOpen && !vm.commentsOpen) {
-                    ViewTopBar(
-                        title = title,
-                        onClose = vm::close,
-                        onEdit = vm::startEditing,
-                        onShare = vm::save,
-                        onFind = vm::openFind,
-                        onMore = { vm.overflowOpen = true },
-                    )
-                }
-                // sideways, typing gets the whole height: the bar goes while the keyboard is up
-                AnimatedVisibility(visible = vm.editing && !vm.paletteOpen && !vm.findSettingsOpen && !(landscape && imeBottom > 0), enter = HEADER_IN, exit = HEADER_OUT) {
-                    EditTopBar(
-                        canUndo = info.canUndo,
-                        mobileView = mobile,
-                        onDone = vm::stopEditing,
-                        onShowCommands = {
-                            if (vm.findOpen) vm.closeFind()
-                            vm.togglePalette()
-                        },
-                        onShare = vm::save,
-                        onFind = vm::openFind,
-                        onMobileView = vm::toggleMobileView,
-                        onUndo = vm::undo,
-                        onMore = { vm.overflowOpen = true },
-                    )
-                }
-                Box(
-                    Modifier.weight(1f).fillMaxWidth().onSizeChanged {
-                        vm.setViewWidth(it.width, density)
-                        docHeight = it.height
-                    },
-                ) {
-                    DocumentView(
-                        engine = engine,
-                        info = info,
-                        selection = selection,
-                        composing = vm.composing,
-                        viewport = viewport,
-                        mobile = mobile,
-                        selectionColor = WordColors.Selection,
-                        caretColor = if (vm.pagesDark) androidx.compose.ui.graphics.Color.White else androidx.compose.ui.graphics.Color.Black,
-                        showCaret = vm.editing && !showingMatch,
-                        onTap = { page, x, y -> vm.tap(page, x, y) },
-                        onDoubleTap = { page, x, y ->
-                            toolbarAway = false
-                            vm.selectWord(page, x, y)
-                        },
-                        highlights = vm.readingRects,
-                        wordHighlights = vm.readingWord,
-                        // comment marks show with markup and in Simple Markup, as the reference's do
-                        commentMarks = if (vm.review?.showMarkup != false || vm.review?.markup == "simpleMarkup") vm.commentMarks.map { it.line } else emptyList(),
-                        look = vm.review?.markup,
-                        activeMark = vm.commentMarks.firstOrNull { it.id.toInt() == vm.activeComment }?.line,
-                        activeRange = vm.commentRange,
-                        modifier = Modifier.fillMaxSize(),
-                        ink = if (vm.editing && vm.inkOn) {
-                            val hl = vm.inkTool == "highlighter"
-                            InkSettings(vm.inkTool, hexColor(if (hl) vm.highlighterColor else vm.penColor), if (hl) vm.highlighterWidth else vm.penWidth)
-                        } else null,
-                        onStroke = { page, points -> vm.stroke(page, points) },
-                        onErase = { page, x, y -> vm.eraseAt(page, x, y) },
-                        handleColor = if (vm.editing && !vm.inkOn && !showingMatch) WordColors.Accent else androidx.compose.ui.graphics.Color.Unspecified,
-                        onHandleDrag = { end, page, x, y -> vm.moveSelectionEnd(end, page, x, y) },
-                        dark = vm.pagesDark,
-                        findMatches = find?.matches.orEmpty(),
-                        findCurrent = find?.currentRects.orEmpty(),
-                        findCurrentLines = find?.currentLines.orEmpty(),
-                        objectHandles = vm.editing && !vm.inkOn && vm.format?.`object` != null,
-                        objectMovable = vm.format?.objectInline == false,
-                        keepRatio = vm.format?.`object` == "picture",
-                        cropping = vm.cropping && vm.format?.`object` == "picture",
-                        onObjectEdit = vm::objectEdit,
-                    )
-                    if (cover.value > 0f) Box(Modifier.matchParentSize().graphicsLayer { alpha = cover.value }.background(if (vm.pagesDark) WordColors.DarkPage else androidx.compose.ui.graphics.Color.White))
-                    Scrubber(viewport, Modifier.align(Alignment.TopStart))
-                    if (vm.contextBar && (vm.editing || vm.link != null || vm.format?.noteHere != null) && !vm.paletteOpen) {
-                        val sel = vm.selection
-                        ContextBar(
-                            link = vm.link != null && sel?.collapsed != false,
-                            editing = vm.editing,
-                            onOpenLink = vm::openLink,
-                            note = vm.format?.noteHere,
-                            onGoToNote = vm::goToNote,
-                            onEditLink = vm::startEditLink,
-                            onRemoveLink = vm::removeLink,
-                            hasSelection = sel?.collapsed == false,
-                            equation = sel?.equation != null,
-                            onEquationForm = { form -> vm.command("equation.convert", json("to" to form)) },
-                            objectKind = vm.format?.`object`,
-                            objectIcon = vm.format?.objectIcon == true,
-                            canPaste = vm.canPaste(),
-                            onDelete = { vm.command("text.delete") },
-                            onReplace = {
-                                vm.contextBar = false
-                                vm.pictureRequests.trySend("replace")
-                            },
-                            onEditText = vm::editObjectText,
-                            onZoomIn = {
-                                vm.contextBar = false
-                                vm.zoom("object")
-                            },
-                            suggestions = vm.suggestions,
-                            onSuggestion = vm::applySuggestion,
-                            onIgnore = { vm.dismissSpelling("review.ignoreAll") },
-                            onAddWord = { vm.dismissSpelling("review.addToDictionary") },
-                            onCut = { vm.copy(cut = true) },
-                            onCopy = { vm.copy(cut = false) },
-                            onPaste = vm::paste,
-                            onComment = {
-                                vm.contextBar = false
-                                vm.openComments(write = true)
-                            },
-                            // centred over the selection, kept inside the view; under it when there's no room above
-                            modifier = Modifier.layout { measurable, constraints ->
-                                val margin = 8.dp.roundToPx()
-                                val bar = measurable.measure(constraints.copy(minWidth = 0, minHeight = 0, maxWidth = (constraints.maxWidth - 2 * margin).coerceAtLeast(0)))
-                                layout(bar.width, bar.height) {
-                                    val first = sel?.objectFrame ?: sel?.rects?.firstOrNull()
-                                    val top = first?.let { viewport.onPage(it.page.toInt(), it.x + it.width / 2f, it.y) }
-                                        ?: sel?.focus?.let { viewport.onPage(it.page.toInt(), it.x, it.top) }
-                                        ?: androidx.compose.ui.geometry.Offset.Zero
-                                    val bottom = sel?.focus?.let { viewport.onPage(it.page.toInt(), it.x, it.top + it.height) } ?: top
-                                    val gap = 12.dp.toPx()
-                                    val y = if (top.y - bar.height - gap > 0f) top.y - bar.height - gap else bottom.y + 30.dp.toPx()
-                                    val x = (top.x - bar.width / 2f).coerceIn(margin.toFloat(), (constraints.maxWidth - bar.width - margin).toFloat().coerceAtLeast(margin.toFloat()))
-                                    bar.place(x.toInt(), y.toInt())
-                                }
-                            },
+                if (isTablet) {
+                    TabletTitleBar(vm, title)
+                    RibbonTabStrip(vm)
+                    AnimatedVisibility(visible = !vm.ribbonCollapsed, enter = HEADER_IN, exit = HEADER_OUT) {
+                        RibbonCommandStrip(vm)
+                    }
+                    if (vm.showRuler && !mobile) {
+                        DocumentRuler(
+                            viewport = viewport,
+                            pageSetup = vm.pageSetup,
+                            format = vm.format,
+                            leftPaneOffsetPx = if (vm.headingsOpen) 248f * density else 0f,
                         )
                     }
-                    AndroidView(
-                        factory = { ctx -> EditorInputView(ctx).also { it.listener = listener; input = it } },
-                        modifier = Modifier.size(1.dp),
-                    )
-                    if (vm.findOpen) FindBar(vm, Modifier.align(Alignment.TopCenter))
-                    vm.formPick?.let { FormPicker(vm, it) }
-                    vm.resumeOffer?.let { (fraction, page) ->
-                        ResumeCallout(
-                            page = page + 1,
-                            onGo = {
-                                viewport.scrollToFraction(fraction)
-                                vm.dismissResume()
-                            },
-                            onClose = vm::dismissResume,
-                            modifier = Modifier.align(Alignment.BottomCenter).padding(start = 16.dp, end = 16.dp, bottom = 88.dp),
+                } else {
+                    // Phone UI (< 600dp): unchanged WordCraft reading & editing bars
+                    if (!vm.editing && !vm.findSettingsOpen && !vm.commentsOpen) {
+                        ViewTopBar(
+                            title = title,
+                            onClose = vm::close,
+                            onEdit = vm::startEditing,
+                            onShare = vm::save,
+                            onFind = vm::openFind,
+                            onMore = { vm.overflowOpen = true },
                         )
-                        LaunchedEffect(fraction, page) {
-                            kotlinx.coroutines.delay(RESUME_SHOWN_MS)
-                            vm.dismissResume()
+                    }
+                    AnimatedVisibility(visible = vm.editing && !vm.paletteOpen && !vm.findSettingsOpen && !(landscape && imeBottom > 0), enter = HEADER_IN, exit = HEADER_OUT) {
+                        EditTopBar(
+                            canUndo = info.canUndo,
+                            mobileView = mobile,
+                            onDone = vm::stopEditing,
+                            onShowCommands = {
+                                if (vm.findOpen) vm.closeFind()
+                                vm.togglePalette()
+                            },
+                            onShare = vm::save,
+                            onFind = vm::openFind,
+                            onMobileView = vm::toggleMobileView,
+                            onUndo = vm::undo,
+                            onMore = { vm.overflowOpen = true },
+                        )
+                    }
+                }
+                Row(Modifier.weight(1f).fillMaxWidth()) {
+                    if (isTablet && vm.headingsOpen) {
+                        Row(Modifier.width(248.dp).fillMaxSize()) {
+                            HeadingsSheet(vm, Modifier.weight(1f).fillMaxSize())
+                            Box(Modifier.width(1.dp).fillMaxSize().background(WordColors.CardBorder))
                         }
                     }
-                    // the drawings message, a card over the pages above the pill, as the reference's
-                    Shown(
-                        visible = !vm.editing && !vm.findOpen && !vm.reading && !vm.commentsOpen && !vm.headingsOpen && !vm.checkOpen && mobile && vm.hasDrawings && !vm.messageBarClosed,
-                        enter = fadeIn(tween(io.github.artcraftandroid.wordcraft.ui.Motion.BASIC, delayMillis = io.github.artcraftandroid.wordcraft.ui.Motion.QUICKEST)),
-                        exit = fadeOut(tween(io.github.artcraftandroid.wordcraft.ui.Motion.SHORT)),
-                        modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = (16 + 56 + 26).dp),
-                    ) {
-                        MessageCard(
-                            text = "This document has pictures, shapes or drawings that Mobile View can't show the way the pages do.",
-                            onPrintLayout = vm::toggleMobileView,
-                            onClose = { vm.messageBarClosed = true },
-                        )
-                    }
-                    if (!vm.editing && !vm.findOpen && !vm.reading && !vm.commentsOpen && !vm.headingsOpen && !vm.checkOpen) {
-                        ViewPill(
-                            mobileView = mobile,
-                            onToggleView = vm::toggleMobileView,
-                            onReadAloud = vm::startReadAloud,
-                            onComments = { vm.openComments() },
-                            onShare = vm::save,
-                            modifier = if (landscape) Modifier.align(Alignment.BottomStart).padding(start = 30.dp, bottom = 12.dp) else Modifier.align(Alignment.BottomCenter).padding(bottom = 16.dp),
-                        )
-                    }
-                    // the toolbar floats over the pages above the keyboard: it slides up into place
-                    // (from behind the keyboard), and goes at once
-                    Shown(
-                        visible = toolbarOn,
-                        enter = slideInVertically(tween(io.github.artcraftandroid.wordcraft.ui.Motion.FLOATING, easing = androidx.compose.animation.core.FastOutSlowInEasing)) { (80 * density).toInt() },
-                        exit = ExitTransition.None,
-                        modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = PILL_MARGIN).graphicsLayer {
-                            translationY = away * 96f * density
-                            alpha = 1f - away
+                    Box(
+                        Modifier.weight(1f).fillMaxSize().onSizeChanged {
+                            viewport.setView(it.width.toFloat(), it.height.toFloat())
+                            vm.setViewWidth(it.width, density)
+                            docHeight = it.height
                         },
                     ) {
-                        if (vm.insertBar) {
-                            InsertToolbar(
-                                onClose = { vm.insertBar = false },
-                                onPicture = { vm.pictureRequests.trySend("pick") },
-                                onCamera = { vm.pictureRequests.trySend("camera") },
-                                onPageBreak = { vm.command("insert.pageBreak") },
-                                onTable = { vm.openInsert("table") },
-                                onLink = { vm.linkPane = true },
-                                onShapes = { vm.openInsert("shapes") },
-                                onComment = { vm.openComments(write = true) },
-                                onMore = { vm.openInsert() },
+                        DocumentView(
+                            engine = engine,
+                            info = info,
+                            selection = selection,
+                            composing = vm.composing,
+                            viewport = viewport,
+                            mobile = mobile,
+                            selectionColor = if (vm.pagesDark) androidx.compose.ui.graphics.Color(0x667C93F0) else WordColors.Selection,
+                            caretColor = if (vm.pagesDark) androidx.compose.ui.graphics.Color.White else androidx.compose.ui.graphics.Color.Black,
+                            showCaret = vm.editing && !showingMatch,
+                            onTap = { page, x, y -> vm.tap(page, x, y) },
+                            onDoubleTap = { page, x, y ->
+                                toolbarAway = false
+                                val ps = vm.pageSetup
+                                val pg = info.pages.getOrNull(page)
+                                val mTop = ps?.marginTop ?: 72f
+                                val mBot = ps?.marginBottom ?: 72f
+                                if (!mobile && vm.editing && pg != null) {
+                                    when {
+                                        y < mTop && !inHeaderFooter -> {
+                                            vm.command("insert.editHeader", json("page" to page))
+                                            return@DocumentView
+                                        }
+                                        y > pg.height - mBot && !inHeaderFooter -> {
+                                            vm.command("insert.editFooter", json("page" to page))
+                                            return@DocumentView
+                                        }
+                                        inHeaderFooter && y >= mTop && y <= pg.height - mBot -> {
+                                            vm.command("insert.closeHeader")
+                                            return@DocumentView
+                                        }
+                                    }
+                                }
+                                vm.selectWord(page, x, y)
+                            },
+                            highlights = vm.readingRects,
+                            wordHighlights = vm.readingWord,
+                            // comment marks show with markup and in Simple Markup, as the reference's do
+                            commentMarks = if (vm.review?.showMarkup != false || vm.review?.markup == "simpleMarkup") vm.commentMarks.map { it.line } else emptyList(),
+                            look = vm.review?.markup,
+                            activeMark = vm.commentMarks.firstOrNull { it.id.toInt() == vm.activeComment }?.line,
+                            activeRange = vm.commentRange,
+                            modifier = Modifier.fillMaxSize(),
+                            ink = if (vm.editing && vm.inkOn) {
+                                val hl = vm.inkTool == "highlighter"
+                                InkSettings(vm.inkTool, hexColor(if (hl) vm.highlighterColor else vm.penColor), if (hl) vm.highlighterWidth else vm.penWidth)
+                            } else null,
+                            onStroke = { page, points -> vm.stroke(page, points) },
+                            onErase = { page, x, y -> vm.eraseAt(page, x, y) },
+                            handleColor = if (vm.editing && !vm.inkOn && !showingMatch) WordColors.Accent else androidx.compose.ui.graphics.Color.Unspecified,
+                            onHandleDrag = { end, page, x, y -> vm.moveSelectionEnd(end, page, x, y) },
+                            dark = vm.pagesDark,
+                            findMatches = find?.matches.orEmpty(),
+                            findCurrent = find?.currentRects.orEmpty(),
+                            findCurrentLines = find?.currentLines.orEmpty(),
+                            objectHandles = vm.editing && !vm.inkOn && vm.format?.`object` != null,
+                            objectMovable = vm.format?.objectInline == false,
+                            keepRatio = vm.format?.`object` == "picture",
+                            cropping = vm.cropping && vm.format?.`object` == "picture",
+                            onObjectEdit = vm::objectEdit,
+                            showGridlines = isTablet && vm.showGridlines,
+                            pageSetup = vm.pageSetup,
+                            editingHeaderFooter = inHeaderFooter,
+                        )
+                        if (cover.value > 0f) Box(Modifier.matchParentSize().graphicsLayer { alpha = cover.value }.background(if (vm.pagesDark) WordColors.DarkPage else androidx.compose.ui.graphics.Color.White))
+                        DocumentScrollbar(
+                            viewport = viewport,
+                            totalPages = info.pages.size,
+                            darkPages = vm.pagesDark,
+                            modifier = Modifier.matchParentSize(),
+                        )
+                        if (vm.contextBar && (vm.editing || vm.link != null || vm.format?.noteHere != null) && (isTablet || !vm.paletteOpen)) {
+                            val sel = vm.selection
+                            ContextBar(
+                                link = vm.link != null && sel?.collapsed != false,
+                                editing = vm.editing,
+                                onOpenLink = vm::openLink,
+                                note = vm.format?.noteHere,
+                                onGoToNote = vm::goToNote,
+                                onEditLink = vm::startEditLink,
+                                onRemoveLink = vm::removeLink,
+                                hasSelection = sel?.collapsed == false,
+                                equation = sel?.equation != null,
+                                onEquationForm = { form -> vm.command("equation.convert", json("to" to form)) },
+                                objectKind = vm.format?.`object`,
+                                objectIcon = vm.format?.objectIcon == true,
+                                canPaste = vm.canPaste(),
+                                onDelete = { vm.command("text.delete") },
+                                onReplace = {
+                                    vm.contextBar = false
+                                    vm.pictureRequests.trySend("replace")
+                                },
+                                onEditText = vm::editObjectText,
+                                onZoomIn = {
+                                    vm.contextBar = false
+                                    vm.zoom("object")
+                                },
+                                suggestions = vm.suggestions,
+                                onSuggestion = vm::applySuggestion,
+                                onIgnore = { vm.dismissSpelling("review.ignoreAll") },
+                                onAddWord = { vm.dismissSpelling("review.addToDictionary") },
+                                onCut = { vm.copy(cut = true) },
+                                onCopy = { vm.copy(cut = false) },
+                                onPaste = vm::paste,
+                                onComment = {
+                                    vm.contextBar = false
+                                    vm.openComments(write = true)
+                                },
+                                // centred over the selection, kept inside the view; under it when there's no room above
+                                modifier = Modifier.layout { measurable, constraints ->
+                                    val margin = 8.dp.roundToPx()
+                                    val bar = measurable.measure(constraints.copy(minWidth = 0, minHeight = 0, maxWidth = (constraints.maxWidth - 2 * margin).coerceAtLeast(0)))
+                                    layout(bar.width, bar.height) {
+                                        val first = sel?.objectFrame ?: sel?.rects?.firstOrNull()
+                                        val top = first?.let { viewport.onPage(it.page.toInt(), it.x + it.width / 2f, it.y) }
+                                            ?: sel?.focus?.let { viewport.onPage(it.page.toInt(), it.x, it.top) }
+                                            ?: androidx.compose.ui.geometry.Offset.Zero
+                                        val bottom = sel?.focus?.let { viewport.onPage(it.page.toInt(), it.x, it.top + it.height) } ?: top
+                                        val gap = 12.dp.toPx()
+                                        val y = if (top.y - bar.height - gap > 0f) top.y - bar.height - gap else bottom.y + 30.dp.toPx()
+                                        val x = (top.x - bar.width / 2f).coerceIn(margin.toFloat(), (constraints.maxWidth - bar.width - margin).toFloat().coerceAtLeast(margin.toFloat()))
+                                        bar.place(x.toInt(), y.toInt())
+                                    }
+                                },
                             )
-                        } else {
-                            // a table cell's, picture's or shape's own buttons first; a picture or shape has no text buttons
-                            val text = if (vm.format?.`object` != null) emptyList() else textPillItems(
-                                state = vm.format,
-                                highlight = hexColor(vm.lastHighlight.second),
-                                fontColor = hexColor(vm.lastFontColor),
-                                canUndo = info.canUndo,
-                                onCommand = { vm.command(it) },
-                                onHighlight = { vm.openPalette("highlight") },
-                                onFontColor = { vm.openPalette("fontColor") },
-                                onComment = { vm.openComments(write = true) },
-                                onLink = { vm.linkPane = true },
-                                onPicture = { vm.pictureRequests.trySend("pick") },
-                                onTable = { vm.openInsert("table") },
-                                onUndo = vm::undo,
-                                onDictate = { vm.dictationRequests.trySend(Unit) },
+                        }
+                        AndroidView(
+                            factory = { ctx -> EditorInputView(ctx).also { it.listener = listener; input = it } },
+                            modifier = Modifier.size(1.dp),
+                        )
+                        if (vm.findOpen) FindBar(vm, Modifier.align(Alignment.TopCenter))
+                        vm.formPick?.let { FormPicker(vm, it) }
+                        vm.resumeOffer?.let { (fraction, page) ->
+                            ResumeCallout(
+                                page = page + 1,
+                                onGo = {
+                                    viewport.scrollToFraction(fraction)
+                                    vm.dismissResume()
+                                },
+                                onClose = vm::dismissResume,
+                                modifier = Modifier.align(Alignment.BottomCenter).padding(start = 16.dp, end = 16.dp, bottom = 88.dp),
                             )
-                            // a selected picture, icon or shape's bar has no Insert (+), as the reference's has none
-                            val insert = if (vm.format?.`object` != null) null else ({ vm.insertBar = true })
-                            FloatingToolbar(contextPillItems(vm, contextTab(vm.format)) + text, onInsert = insert, onMore = { vm.openPalette() })
+                            LaunchedEffect(fraction, page) {
+                                kotlinx.coroutines.delay(RESUME_SHOWN_MS)
+                                vm.dismissResume()
+                            }
+                        }
+                        // the drawings message, a card over the pages above the pill, as the reference's
+                        Shown(
+                            visible = !isTablet && !vm.editing && !vm.findOpen && !vm.reading && !vm.commentsOpen && !vm.headingsOpen && !vm.checkOpen && mobile && vm.hasDrawings && !vm.messageBarClosed,
+                            enter = fadeIn(tween(io.github.artcraftandroid.wordcraft.ui.Motion.BASIC, delayMillis = io.github.artcraftandroid.wordcraft.ui.Motion.QUICKEST)),
+                            exit = fadeOut(tween(io.github.artcraftandroid.wordcraft.ui.Motion.SHORT)),
+                            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = (16 + 56 + 26).dp),
+                        ) {
+                            MessageCard(
+                                text = "This document has pictures, shapes or drawings that Mobile View can't show the way the pages do.",
+                                onPrintLayout = vm::toggleMobileView,
+                                onClose = { vm.messageBarClosed = true },
+                            )
+                        }
+                        if (!isTablet && !vm.editing && !vm.findOpen && !vm.reading && !vm.commentsOpen && !vm.headingsOpen && !vm.checkOpen) {
+                            ViewPill(
+                                mobileView = mobile,
+                                onToggleView = vm::toggleMobileView,
+                                onReadAloud = vm::startReadAloud,
+                                onComments = { vm.openComments() },
+                                onShare = vm::save,
+                                modifier = if (landscape) Modifier.align(Alignment.BottomStart).padding(start = 30.dp, bottom = 12.dp) else Modifier.align(Alignment.BottomCenter).padding(bottom = 16.dp),
+                            )
+                        }
+                        // Phone floating toolbar above keyboard
+                        Shown(
+                            visible = toolbarOn,
+                            enter = slideInVertically(tween(io.github.artcraftandroid.wordcraft.ui.Motion.FLOATING, easing = androidx.compose.animation.core.FastOutSlowInEasing)) { (80 * density).toInt() },
+                            exit = ExitTransition.None,
+                            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = PILL_MARGIN).graphicsLayer {
+                                translationY = away * 96f * density
+                                alpha = 1f - away
+                            },
+                        ) {
+                            if (vm.insertBar) {
+                                InsertToolbar(
+                                    onClose = { vm.insertBar = false },
+                                    onPicture = { vm.pictureRequests.trySend("pick") },
+                                    onCamera = { vm.pictureRequests.trySend("camera") },
+                                    onPageBreak = { vm.command("insert.pageBreak") },
+                                    onTable = { vm.openInsert("table") },
+                                    onLink = { vm.linkPane = true },
+                                    onShapes = { vm.openInsert("shapes") },
+                                    onComment = { vm.openComments(write = true) },
+                                    onMore = { vm.openInsert() },
+                                )
+                            } else {
+                                val text = if (vm.format?.`object` != null) emptyList() else textPillItems(
+                                    state = vm.format,
+                                    highlight = hexColor(vm.lastHighlight.second),
+                                    fontColor = hexColor(vm.lastFontColor),
+                                    canUndo = info.canUndo,
+                                    onCommand = { vm.command(it) },
+                                    onHighlight = { vm.openPalette("highlight") },
+                                    onFontColor = { vm.openPalette("fontColor") },
+                                    onComment = { vm.openComments(write = true) },
+                                    onLink = { vm.linkPane = true },
+                                    onPicture = { vm.pictureRequests.trySend("pick") },
+                                    onTable = { vm.openInsert("table") },
+                                    onUndo = vm::undo,
+                                    onDictate = { vm.dictationRequests.trySend(Unit) },
+                                )
+                                val insert = if (vm.format?.`object` != null) null else ({ vm.insertBar = true })
+                                FloatingToolbar(contextPillItems(vm, contextTab(vm.format)) + text, onInsert = insert, onMore = { vm.openPalette() })
+                            }
+                        }
+                    }
+                    // Tablet Docked Right Panes (Comments / Check Document / Find Settings)
+                    if (isTablet) {
+                        when {
+                            vm.commentsOpen && !vm.commentWriting -> Row(Modifier.width(300.dp).fillMaxSize()) {
+                                Box(Modifier.width(1.dp).fillMaxSize().background(WordColors.CardBorder))
+                                CommentsSheet(vm, Modifier.weight(1f).fillMaxSize())
+                            }
+                            vm.checkOpen -> Row(Modifier.width(300.dp).fillMaxSize()) {
+                                Box(Modifier.width(1.dp).fillMaxSize().background(WordColors.CardBorder))
+                                CheckSheet(vm, Modifier.weight(1f).fillMaxSize())
+                            }
+                            vm.findSettingsOpen -> Row(Modifier.width(280.dp).fillMaxSize()) {
+                                Box(Modifier.width(1.dp).fillMaxSize().background(WordColors.CardBorder))
+                                FindSettingsSheet(vm, Modifier.weight(1f).fillMaxSize())
+                            }
                         }
                     }
                 }
                 if (vm.reading) {
                     if (vm.audioSettingsOpen) AudioSettingsSheet(vm)
                     ReadAloudBar(vm)
-                } else if (vm.commentsOpen && !vm.commentWriting) {
-                    CommentsSheet(vm, Modifier.fillMaxWidth().height(paletteHeight))
-                } else if (vm.headingsOpen) {
-                    HeadingsSheet(vm, Modifier.fillMaxWidth().height(paletteHeight))
-                } else if (vm.checkOpen) {
-                    CheckSheet(vm, Modifier.fillMaxWidth().height(paletteHeight))
-                } else if (vm.findSettingsOpen) {
-                    FindSettingsSheet(vm, Modifier.fillMaxWidth().height(paletteHeight))
-                } else if (vm.editing && vm.paletteOpen && (imeBottom == 0 || vm.paletteTyping)) {
-                    PaletteSheet(vm, onFind = vm::openFind, modifier = Modifier.fillMaxWidth().height(paletteHeight))
+                } else if (!isTablet) {
+                    if (vm.commentsOpen && !vm.commentWriting) {
+                        CommentsSheet(vm, Modifier.fillMaxWidth().height(paletteHeight))
+                    } else if (vm.headingsOpen) {
+                        HeadingsSheet(vm, Modifier.fillMaxWidth().height(paletteHeight))
+                    } else if (vm.checkOpen) {
+                        CheckSheet(vm, Modifier.fillMaxWidth().height(paletteHeight))
+                    } else if (vm.findSettingsOpen) {
+                        FindSettingsSheet(vm, Modifier.fillMaxWidth().height(paletteHeight))
+                    } else if (vm.editing && vm.paletteOpen && (imeBottom == 0 || vm.paletteTyping)) {
+                        PaletteSheet(vm, onFind = vm::openFind, modifier = Modifier.fillMaxWidth().height(paletteHeight))
+                    }
+                }
+                if (isTablet) {
+                    TabletStatusBar(vm, viewport)
                 }
             }
             // writing a reply or a new comment: the Comments pane over everything, above the keyboard
@@ -554,6 +664,15 @@ fun EditorScreen(vm: AppViewModel) {
                 FormPane("Comment", "Post", listOf("Comment"), onDone = { (text) -> vm.addComment(text) }, onCancel = { vm.commentPane = false }, modifier = Modifier.fillMaxSize())
             }
             OverflowSheet(vm, visible = vm.overflowOpen, onSaveAs = { vm.saveAs() })
+            if (vm.pageNumberDialogOpen) {
+                PageNumberDialog(vm, onDismiss = { vm.pageNumberDialogOpen = false })
+            }
+            if (vm.wordCountDialogOpen) {
+                WordCountDialog(vm, onDismiss = { vm.wordCountDialogOpen = false })
+            }
+            if (isTablet && vm.tellMeOpen) {
+                TellMeDialog(vm, onFind = vm::openFind, onDismiss = { vm.tellMeOpen = false })
+            }
             if (vm.confirmClose) {
                 androidx.compose.material3.AlertDialog(
                     onDismissRequest = { vm.confirmClose = false },
@@ -586,29 +705,236 @@ private fun Shown(
 ) = AnimatedVisibility(visible = visible, modifier = modifier, enter = enter, exit = exit, content = content)
 
 /**
- * The navigation scrubber: a thin tab on the left edge at how far down the document is; drag it
- * to jump through the document.
+ * Interactive right-edge vertical scrollbar (with proportional thumb, track-tap jump, smooth drag,
+ * and floating `Page X of Y` badge while scrolling) plus a bottom horizontal scrollbar when zoomed in.
+ * Holds [DocumentViewport.gesturing] while dragged so auto-reveal never fights manual scrolling.
  */
 @Composable
-private fun Scrubber(viewport: DocumentViewport, modifier: Modifier = Modifier) {
-    val tabH = 95.dp
-    BoxWithConstraints(modifier.fillMaxSize()) {
-        val travel = maxHeight - tabH
+private fun DocumentScrollbar(
+    viewport: DocumentViewport,
+    totalPages: Int,
+    darkPages: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val canV = viewport.canScrollVertically
+    val canH = viewport.canScrollHorizontally
+    if (!canV && !canH) return
+
+    var draggingV by remember { mutableStateOf(false) }
+    var draggingH by remember { mutableStateOf(false) }
+    var recentlyScrolled by remember { mutableStateOf(false) }
+
+    LaunchedEffect(viewport) {
+        var first = true
+        androidx.compose.runtime.snapshotFlow { viewport.scrollY to viewport.scrollX }
+            .collectLatest {
+                if (first) {
+                    first = false
+                    return@collectLatest
+                }
+                recentlyScrolled = true
+                kotlinx.coroutines.delay(1300)
+                recentlyScrolled = false
+            }
+    }
+
+    val vActive = draggingV || recentlyScrolled
+    val thumbAlpha by androidx.compose.animation.core.animateFloatAsState(
+        targetValue = if (vActive) 1f else 0.55f,
+        animationSpec = tween(180),
+        label = "vScrollAlpha",
+    )
+    val idleThumbColor = if (darkPages) androidx.compose.ui.graphics.Color(0xFFB4C0D4) else androidx.compose.ui.graphics.Color(0xFF7B8798)
+    val trackColor = if (darkPages) androidx.compose.ui.graphics.Color(0x28FFFFFF) else androidx.compose.ui.graphics.Color(0x181B2A44)
+    val pillBg = if (darkPages) androidx.compose.ui.graphics.Color(0xEE232934) else WordColors.CardSurface
+    val pillBorder = if (darkPages) androidx.compose.ui.graphics.Color(0xFF3E4656) else WordColors.CardBorder
+    val pillText = if (darkPages) androidx.compose.ui.graphics.Color(0xFFF0F4FA) else WordColors.OnPill
+
+    BoxWithConstraints(modifier) {
         val density = LocalDensity.current
-        val shape = androidx.compose.foundation.shape.RoundedCornerShape(topEnd = 3.dp, bottomEnd = 3.dp)
-        Box(
-            Modifier
-                .offset { androidx.compose.ui.unit.IntOffset(0, (viewport.scrollFraction * travel.toPx()).toInt()) }
-                .size(14.dp, tabH)
-                .pointerInput(viewport) {
-                    detectVerticalDragGestures { change, dy ->
-                        change.consume()
-                        val range = with(density) { travel.toPx() }
-                        if (range > 0f) viewport.scrollToFraction(viewport.scrollFraction + dy / range)
-                    }
-                },
-        ) {
-            Box(Modifier.size(4.dp, tabH).background(WordColors.Surface, shape).border(1.dp, WordColors.PageBorder, shape))
+        val containerMaxH = maxHeight
+        val containerH = with(density) { containerMaxH.toPx() }
+        val containerW = with(density) { maxWidth.toPx() }
+
+        if (canV && containerH > 0f) {
+            val edgePadPx = with(density) { 8.dp.toPx() }
+            val minThumbPx = with(density) { 48.dp.toPx() }
+            val trackH = (containerH - 2f * edgePadPx).coerceAtLeast(1f)
+            val thumbH = (trackH * viewport.verticalThumbFraction).coerceIn(minThumbPx.coerceAtMost(trackH), (trackH * 0.48f).coerceAtLeast(minThumbPx.coerceAtMost(trackH)))
+            val travel = (trackH - thumbH).coerceAtLeast(1f)
+            val thumbTop = edgePadPx + viewport.scrollFraction * travel
+            val thumbW = if (draggingV) 10.dp else 6.dp
+            val thumbShape = androidx.compose.foundation.shape.RoundedCornerShape(50)
+
+            // Floating Page X of Y indicator pill alongside the thumb while scrolling or dragging
+            if (totalPages > 1 && (draggingV || recentlyScrolled)) {
+                val pageNum = (viewport.primaryVisiblePage() + 1).coerceIn(1, totalPages)
+                val pillHeightPx = with(density) { 30.dp.toPx() }
+                val pillTop = (thumbTop + thumbH / 2f - pillHeightPx / 2f).coerceIn(edgePadPx, (containerH - edgePadPx - pillHeightPx).coerceAtLeast(edgePadPx))
+                Box(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .offset { androidx.compose.ui.unit.IntOffset((-36.dp.toPx()).toInt(), pillTop.toInt()) }
+                        .shadow(4.dp, androidx.compose.foundation.shape.RoundedCornerShape(14.dp))
+                        .background(pillBg, androidx.compose.foundation.shape.RoundedCornerShape(14.dp))
+                        .border(1.dp, pillBorder, androidx.compose.foundation.shape.RoundedCornerShape(14.dp))
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                ) {
+                    Text(
+                        "Page $pageNum of $totalPages",
+                        color = pillText,
+                        fontSize = 11.sp,
+                        fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                    )
+                }
+            }
+
+            // Generous 32dp touch lane on the right edge for effortless thumb dragging and track taps
+            Box(
+                Modifier
+                    .align(Alignment.TopEnd)
+                    .width(32.dp)
+                    .height(maxHeight)
+                    .pointerInput(viewport, containerH) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            down.consume()
+                            viewport.cancelFling()
+                            viewport.gesturing = true
+                            draggingV = true
+                            try {
+                                val ePad = 8.dp.toPx()
+                                val tH = (size.height - 2f * ePad).coerceAtLeast(1f)
+                                val minT = 48.dp.toPx()
+                                val th = (tH * viewport.verticalThumbFraction).coerceIn(minT.coerceAtMost(tH), (tH * 0.48f).coerceAtLeast(minT.coerceAtMost(tH)))
+                                val tr = (tH - th).coerceAtLeast(1f)
+                                val curTop = ePad + viewport.scrollFraction * tr
+                                val onThumb = down.position.y >= curTop - 12.dp.toPx() && down.position.y <= curTop + th + 12.dp.toPx()
+                                val grabOffset = if (onThumb) {
+                                    (down.position.y - curTop).coerceIn(0f, th)
+                                } else {
+                                    // Tapped directly on the track: jump thumb center to finger
+                                    val targetF = ((down.position.y - ePad - th / 2f) / tr).coerceIn(0f, 1f)
+                                    viewport.scrollToFraction(targetF)
+                                    th / 2f
+                                }
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val c = event.changes.firstOrNull { it.id == down.id }
+                                    if (c != null && c.pressed) {
+                                        val nextF = ((c.position.y - ePad - grabOffset) / tr).coerceIn(0f, 1f)
+                                        viewport.scrollToFraction(nextF)
+                                        c.consume()
+                                    }
+                                } while (event.changes.any { it.pressed })
+                            } finally {
+                                draggingV = false
+                                viewport.gesturing = false
+                            }
+                        }
+                    },
+            ) {
+                // Subtle rail track when active
+                if (vActive) {
+                    Box(
+                        Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(end = 5.dp, top = 8.dp, bottom = 8.dp)
+                            .width(4.dp)
+                            .height((containerMaxH - 16.dp).coerceAtLeast(0.dp))
+                            .background(trackColor, thumbShape),
+                    )
+                }
+                // Draggable thumb pill
+                Box(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .offset { androidx.compose.ui.unit.IntOffset(0, thumbTop.toInt()) }
+                        .padding(end = if (draggingV) 2.dp else 4.dp)
+                        .size(thumbW, with(density) { thumbH.toDp() })
+                        .graphicsLayer { alpha = thumbAlpha }
+                        .background(if (draggingV) WordColors.Accent else idleThumbColor, thumbShape),
+                )
+            }
+        }
+
+        // Bottom horizontal scrollbar when zoomed wider than the viewport
+        if (canH && containerW > 0f) {
+            val endReservePx = if (canV) with(density) { 36.dp.toPx() } else with(density) { 8.dp.toPx() }
+            val startPadPx = with(density) { 8.dp.toPx() }
+            val trackW = (containerW - startPadPx - endReservePx).coerceAtLeast(1f)
+            val minThumbW = with(density) { 44.dp.toPx() }
+            val thumbW = (trackW * viewport.horizontalThumbFraction).coerceIn(minThumbW.coerceAtMost(trackW), (trackW * 0.6f).coerceAtLeast(minThumbW.coerceAtMost(trackW)))
+            val travelX = (trackW - thumbW).coerceAtLeast(1f)
+            val thumbLeft = startPadPx + viewport.scrollFractionX * travelX
+            val hShape = androidx.compose.foundation.shape.RoundedCornerShape(50)
+
+            Box(
+                Modifier
+                    .align(Alignment.BottomStart)
+                    .width(with(density) { (containerW - endReservePx + startPadPx).coerceAtLeast(1f).toDp() })
+                    .height(16.dp)
+                    .pointerInput(viewport, containerW, canV) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            down.consume()
+                            viewport.cancelFling()
+                            viewport.gesturing = true
+                            val slop = viewConfiguration.touchSlop
+                            var mode = 0 // 0 = undecided, 1 = horizontal thumb drag, 2 = vertical page pan
+                            var lastPos = down.position
+                            var grabOffset = 0f
+                            val sPad = 8.dp.toPx()
+                            val tW = (size.width - 2f * sPad).coerceAtLeast(1f)
+                            val minT = 44.dp.toPx()
+                            val tw = (tW * viewport.horizontalThumbFraction).coerceIn(minT.coerceAtMost(tW), (tW * 0.6f).coerceAtLeast(minT.coerceAtMost(tW)))
+                            val tr = (tW - tw).coerceAtLeast(1f)
+                            val curLeft = sPad + viewport.scrollFractionX * tr
+                            val onThumb = down.position.x >= curLeft - 12.dp.toPx() && down.position.x <= curLeft + tw + 12.dp.toPx()
+                            try {
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val c = event.changes.firstOrNull { it.id == down.id }
+                                    if (c != null && c.pressed) {
+                                        val delta = c.position - down.position
+                                        if (mode == 0 && delta.getDistance() > slop) {
+                                            if (kotlin.math.abs(delta.x) >= kotlin.math.abs(delta.y)) {
+                                                mode = 1
+                                                draggingH = true
+                                                grabOffset = if (onThumb) (down.position.x - curLeft).coerceIn(0f, tw) else tw / 2f
+                                            } else {
+                                                mode = 2
+                                            }
+                                        }
+                                        when (mode) {
+                                            1 -> viewport.scrollToFractionX(((c.position.x - sPad - grabOffset) / tr).coerceIn(0f, 1f))
+                                            2 -> viewport.panBy(0f, c.position.y - lastPos.y)
+                                        }
+                                        lastPos = c.position
+                                        c.consume()
+                                    }
+                                } while (event.changes.any { it.pressed })
+                                // Plain tap on horizontal track jumps horizontally
+                                if (mode == 0 && !onThumb) {
+                                    viewport.scrollToFractionX(((down.position.x - sPad - tw / 2f) / tr).coerceIn(0f, 1f))
+                                }
+                            } finally {
+                                draggingH = false
+                                viewport.gesturing = false
+                            }
+                        }
+                    },
+            ) {
+                Box(
+                    Modifier
+                        .align(Alignment.BottomStart)
+                        .offset { androidx.compose.ui.unit.IntOffset(thumbLeft.toInt(), 0) }
+                        .padding(bottom = 4.dp)
+                        .size(with(density) { thumbW.toDp() }, if (draggingH) 8.dp else 5.dp)
+                        .graphicsLayer { alpha = if (draggingH || recentlyScrolled) 0.95f else 0.5f }
+                        .background(if (draggingH) WordColors.Accent else idleThumbColor, hShape),
+                )
+            }
         }
     }
 }

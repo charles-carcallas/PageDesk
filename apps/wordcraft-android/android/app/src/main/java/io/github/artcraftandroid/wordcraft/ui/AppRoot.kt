@@ -20,7 +20,7 @@ import io.github.artcraftandroid.wordcraft.ui.editor.TextEncodingScreen
  * over the whole width; going back slides the other way.
  */
 @Composable
-fun AppRoot(vm: AppViewModel, onOpen: () -> Unit) {
+fun AppRoot(vm: AppViewModel, onOpen: () -> Unit, onAddFolder: () -> Unit = {}) {
     val context = LocalContext.current
     LaunchedEffect(vm.message) {
         vm.message?.let {
@@ -38,10 +38,11 @@ fun AppRoot(vm: AppViewModel, onOpen: () -> Unit) {
             },
             label = "screens",
         ) { screen ->
+            val version = runCatching { engineVersion() }.getOrDefault("")
             when (screen) {
-                Screen.Start -> StartScreen(vm, onOpen)
+                Screen.Start -> StartScreen(vm, onOpen, onAddFolder = onAddFolder, engineVersion = version)
                 Screen.Editor -> EditorScreen(vm)
-                Screen.Settings -> SettingsScreen(vm, runCatching { engineVersion() }.getOrDefault(""))
+                Screen.Settings -> SettingsScreen(vm, version)
             }
         }
         // a text file's encoding is chosen over whatever screen is showing

@@ -464,6 +464,11 @@ pub fn layout_table(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], ava
     let mut rows: Vec<Vec<CellBox>> = Vec::with_capacity(nrows);
     let mut heights: Vec<f32> = Vec::with_capacity(nrows);
     let mut bottoms: Vec<f32> = Vec::with_capacity(nrows);
+    // Collapsed horizontal border widths from the row above, per grid column, so a row whose cells
+    // declare `top = nil` while the row above declares a visible `bottom` still reserves that
+    // shared border's band (Word collapsed border model).
+    let mut prev_bot_bands = vec![0.0f32; ncols];
+    let band = |b: Option<Border>| b.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0));
     for (ri, row) in t.rows.iter().enumerate() {
         let mut g = 0usize;
         let mut cells = Vec::with_capacity(row.cells.len());
@@ -480,7 +485,75 @@ pub fn layout_table(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], ava
             .iter()
             .map(|c| c.props.margins.unwrap_or(margins_def))
             .fold((0.0f32, 0.0f32), |(top, bottom), m| (top.max(m[0]), bottom.max(m[2])));
-        for (ci, cell) in row.cells.iter().enumerate() {
+        // Pre-resolve cell regions and borders so every cell in the row shares the row's largest
+        // top border band (including any collapsed bottom border from the row above) and, on the
+        // last row, the largest bottom border band — matching Word's row height & baseline alignment.
+        let row_borders = row.props.exceptions.as_ref().and_then(|e| e.borders).unwrap_or_default();
+        let mut resolved_cells: Vec<(Region, Borders)> = Vec::with_capacity(row.cells.len());
+        let mut row_band_t = 0.0f32;
+        let mut row_band_b = 0.0f32;
+        let mut next_bot_bands = vec![0.0f32; ncols];
+        {
+            let mut rg = 0usize;
+            for cell in &row.cells {
+                let span = cell.span();
+                let region = region_of(t, style.as_ref(), ri, rg, span, ncols);
+                if let Some(st) = &style
+                    && !cell_text.iter().any(|(r, _)| *r == region)
+                {
+                    cell_text.push((region, region_text(st, region)));
+                    looks.push((region, region_look(st, region)));
+                }
+                let look = looks.iter().find(|(r, _)| *r == region).map(|(_, l)| l);
+                let tb = tborders;
+                let edge =
+                    |own: Option<Border>, outer: bool, outer_b: Option<Border>, inner_b: Option<Border>| own.or(if outer { outer_b } else { inner_b });
+                let cb = cell.props.borders.unwrap_or_default();
+                let (first_g, last_g) = (rg == 0, rg + span >= ncols);
+                let rb = look.map(|l| region_borders(&l.borders, (ri, nrows), (first_g, last_g))).unwrap_or_default();
+                let mut borders = Borders {
+                    top: edge(cb.top.or(if ri == 0 { row_borders.top } else { row_borders.between }).or(rb.top), ri == 0, tb.top, tb.between),
+                    bottom: edge(
+                        cb.bottom.or(if ri + 1 == nrows { row_borders.bottom } else { row_borders.between }).or(rb.bottom),
+                        ri + 1 == nrows,
+                        tb.bottom,
+                        tb.between,
+                    ),
+                    left: edge(
+                        cb.left.or(if first_g { row_borders.left } else { row_borders.inside_v }).or(if first_g { rb.left } else { rb.inside_v }),
+                        first_g,
+                        tb.left,
+                        tb.inside_v,
+                    ),
+                    right: edge(
+                        cb.right.or(if last_g { row_borders.right } else { row_borders.inside_v }).or(if last_g { rb.right } else { rb.inside_v }),
+                        last_g,
+                        tb.right,
+                        tb.inside_v,
+                    ),
+                    between: None,
+                    inside_v: None,
+                };
+                if rtl {
+                    std::mem::swap(&mut borders.left, &mut borders.right);
+                }
+                if cell.props.vmerge != VMerge::Continue {
+                    let prev_b = prev_bot_bands.get(rg..(rg + span).min(ncols)).into_iter().flatten().copied().fold(0.0f32, f32::max);
+                    row_band_t = row_band_t.max(band(borders.top).max(prev_b));
+                }
+                let bb = band(borders.bottom);
+                if ri + 1 == nrows {
+                    row_band_b = row_band_b.max(bb);
+                }
+                for slot in next_bot_bands.get_mut(rg..(rg + span).min(ncols)).into_iter().flatten() {
+                    *slot = slot.max(bb);
+                }
+                resolved_cells.push((region, borders));
+                rg += span;
+            }
+        }
+        prev_bot_bands = next_bot_bands;
+        for (ci, (cell, (region, borders))) in row.cells.iter().zip(resolved_cells).enumerate() {
             let span = cell.span();
             let x0 = colx.get(g).copied().unwrap_or(acc);
             let x1 = colx.get((g + span).min(ncols)).copied().unwrap_or(acc);
@@ -490,61 +563,13 @@ pub fn layout_table(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], ava
             let m = cell.props.margins.unwrap_or(margins_def);
             let margins = if rtl { [row_top, m[3], row_bottom, m[1]] } else { [row_top, m[1], row_bottom, m[3]] };
             let cw = (x1 - x0 - margins[1] - margins[3]).max(4.0);
-            let region = region_of(t, style.as_ref(), ri, g, span, ncols);
-            // Conditional formatting, later parts winning (ECMA-376 §17.7.6): whole table, column
-            // bands, row bands, first/last column, header/total row, corner cells.
-            if let Some(st) = &style
-                && !cell_text.iter().any(|(r, _)| *r == region)
-            {
-                cell_text.push((region, region_text(st, region)));
-                looks.push((region, region_look(st, region)));
-            }
             let look = looks.iter().find(|(r, _)| *r == region).map(|(_, l)| l);
             let fill = cell.props.shading.or(look.and_then(|l| l.fill));
             let text = cell_text.iter().find(|(r, _)| *r == region).map(|(_, c)| c);
             let mut cpath = path.to_vec();
             cpath.push(ri as u32);
             cpath.push(ci as u32);
-            // Effective borders: cell > table (outer vs inside).
-            let tb = tborders;
-            let edge =
-                |own: Option<Border>, outer: bool, outer_b: Option<Border>, inner_b: Option<Border>| own.or(if outer { outer_b } else { inner_b });
-            let cb = cell.props.borders.unwrap_or_default();
-            // A row's table property exceptions (`w:tblPrEx`) override the table's borders for its cells.
-            let row_borders = row.props.exceptions.as_ref().and_then(|e| e.borders).unwrap_or_default();
-            let (first_g, last_g) = (g == 0, g + span >= ncols);
-            let rb = look.map(|l| region_borders(&l.borders, (ri, nrows), (first_g, last_g))).unwrap_or_default();
-            let mut borders = Borders {
-                top: edge(cb.top.or(if ri == 0 { row_borders.top } else { row_borders.between }).or(rb.top), ri == 0, tb.top, tb.between),
-                bottom: edge(
-                    cb.bottom.or(if ri + 1 == nrows { row_borders.bottom } else { row_borders.between }).or(rb.bottom),
-                    ri + 1 == nrows,
-                    tb.bottom,
-                    tb.between,
-                ),
-                left: edge(
-                    cb.left.or(if first_g { row_borders.left } else { row_borders.inside_v }).or(if first_g { rb.left } else { rb.inside_v }),
-                    first_g,
-                    tb.left,
-                    tb.inside_v,
-                ),
-                right: edge(
-                    cb.right.or(if last_g { row_borders.right } else { row_borders.inside_v }).or(if last_g { rb.right } else { rb.inside_v }),
-                    last_g,
-                    tb.right,
-                    tb.inside_v,
-                ),
-                between: None,
-                inside_v: None,
-            };
-            // The logical start (left) and end (right) borders, drawn mirrored in an RTL table.
-            if rtl {
-                std::mem::swap(&mut borders.left, &mut borders.right);
-            }
-            // Word keeps the cell's text clear of its top border (and the last row's of its bottom
-            // border): the border's width sits on top of the cell margin.
-            let band = |b: Option<Border>| b.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0));
-            let (band_t, band_b) = (band(borders.top), if ri + 1 == nrows { band(borders.bottom) } else { 0.0 });
+            let (band_t, band_b) = (row_band_t, row_band_b);
             let insets = margins[0] + margins[2] + band_t + band_b;
             let turn = cell.props.text_direction;
             let mut turned = None;
@@ -804,14 +829,20 @@ pub fn split_row(row: &RowLayout, cut: f32) -> Option<(RowLayout, RowLayout)> {
         })
         .collect();
     // The top of the first thing that moves on in each cell.
-    let mut kept_any = false;
+    // Word only splits a row across pages when at least one overflowing cell keeps content on the
+    // first page: if every overflowing cell moves whole (e.g. a 2-line widow-controlled cell beside
+    // a 1-line row-number cell), the entire row moves intact to the next page instead of stranding
+    // the short neighbour alone.
+    let mut kept_in_overflowing = false;
     let mut moved = vec![f32::MAX; cells.len()];
     for ((items, splits), m) in cells.iter().zip(&splits).zip(&mut moved) {
+        let mut cell_kept = false;
+        let mut cell_moved = false;
         for (it, &split) in items.iter().zip(splits) {
             let top = if let Some(r) = it.turned_bounds() {
                 // Turned text moves as a whole, like a picture.
                 if fits(r.bottom()) {
-                    kept_any = true;
+                    cell_kept = true;
                     None
                 } else {
                     Some(r.y)
@@ -819,13 +850,13 @@ pub fn split_row(row: &RowLayout, cut: f32) -> Option<(RowLayout, RowLayout)> {
             } else {
                 match it {
                     Placed::Lines { para, l0, l1, y, .. } => {
-                        kept_any |= split > *l0;
+                        cell_kept |= split > *l0;
                         let base = para.lines.get(*l0).map(|l| l.top).unwrap_or(0.0);
                         (split < *l1).then(|| para.lines.get(split).map_or(*y, |l| y + l.top - base))
                     }
                     Placed::Image { rect, .. } | Placed::Shape { rect, .. } | Placed::Graphic { rect, .. } | Placed::Clip { rect, .. } => {
                         if fits(rect.bottom()) {
-                            kept_any = true;
+                            cell_kept = true;
                             None
                         } else {
                             Some(rect.y)
@@ -836,17 +867,24 @@ pub fn split_row(row: &RowLayout, cut: f32) -> Option<(RowLayout, RowLayout)> {
                     // floating table's fixed-height row in an otherwise fitting cell splits the
                     // row there). A row that is just taller than its text (a minimum height)
                     // moves on whole, as in Word.
-                    Placed::Cell { rect, table, .. } if Some(table.0.len()) > own_depth && rect.y < cut && rect.bottom() > cut + 0.01 => Some(cut),
+                    Placed::Cell { rect, table, .. } if Some(table.0.len()) > own_depth && rect.y < cut && rect.bottom() > cut + 0.01 => {
+                        cell_kept = true;
+                        Some(cut)
+                    }
                     _ => None,
                 }
             };
             if let Some(top) = top {
+                cell_moved = true;
                 *m = m.min(top);
             }
         }
+        if cell_moved && cell_kept {
+            kept_in_overflowing = true;
+        }
     }
     let first_moved = moved.iter().copied().fold(f32::MAX, f32::min);
-    if !kept_any || first_moved == f32::MAX {
+    if !kept_in_overflowing || first_moved == f32::MAX {
         return None;
     }
     // How far up things move: each cell's first line that moves on goes to the top of the

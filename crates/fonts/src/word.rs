@@ -84,7 +84,7 @@ fn substitutes(family: &str) -> &'static [&'static str] {
     }
     match f.as_str() {
         "palatino linotype" | "book antiqua" | "palatino" => PALATINO,
-        "arial" | "helvetica" | "arial nova" => ARIAL,
+        "arial" | "helvetica" | "arial nova" | "arial unicode ms" => ARIAL,
         "aptos" | "aptos display" => APTOS,
         "times new roman" | "times" => TIMES,
         "courier new" | "courier" => COURIER,
@@ -102,7 +102,7 @@ fn substitutes(family: &str) -> &'static [&'static str] {
         | "sitka text"
         | "sitka"
         | "aptos serif" => SERIF,
-        _ if f.contains("mono") || f.contains("code") => MONO,
+        _ if f.contains("mono") || (f.contains("code") && !f.contains("unicode")) => MONO,
         _ if f.contains("serif") && !f.contains("sans") => SERIF,
         _ => SANS,
     }
@@ -434,5 +434,13 @@ mod tests {
         }
         // Generic names with "Hebrew" in them also get Hebrew substitutions
         assert!(substitutes("SomeFont Hebrew").contains(&"Noto Sans Hebrew"));
+    }
+
+    #[test]
+    fn unicode_font_names_do_not_substitute_monospace() {
+        assert_eq!(substitutes("Arial Unicode MS"), substitutes("Arial"));
+        assert!(!substitutes("Arial Unicode MS").contains(&"Liberation Mono"));
+        assert!(!substitutes("Lucida Sans Unicode").contains(&"Liberation Mono"));
+        assert!(substitutes("Cascadia Code").contains(&"Liberation Mono"));
     }
 }

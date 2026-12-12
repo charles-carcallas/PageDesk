@@ -887,3 +887,115 @@ fn colour_swatches_have_names() {
     assert_eq!(c.highlights[0].label, "Yellow");
     assert!(c.theme.iter().flatten().chain(&c.standard).chain(&c.highlights).all(|s| !s.label.is_empty()));
 }
+
+#[test]
+fn format_state_exposes_indents_and_show_marks_bumps_revision() {
+    let s = MobileSession::new();
+    s.type_text("Hello PageDesk".into()).unwrap();
+    let before = s.document_info();
+    assert!(!s.format_state().show_marks);
+    assert!(before.word_count >= 2);
+
+    s.execute("para.indents".into(), r#"{"left": 36, "right": 18}"#.into()).unwrap();
+    let f = s.format_state();
+    assert!((f.indent_left - 36.0).abs() < 0.5, "indent_left={}", f.indent_left);
+    assert!((f.indent_right - 18.0).abs() < 0.5, "indent_right={}", f.indent_right);
+
+    s.execute("view.marks".into(), r#"{"value": true}"#.into()).unwrap();
+    let after = s.document_info();
+    assert!(s.format_state().show_marks);
+    assert_ne!(before.revision, after.revision, "toggling view.marks must bump drawn revision");
+}
+
+#[test]
+fn dynamic_page_numbering_supports_four_page_thesis_and_roundtrips_docx() {
+    let s = MobileSession::new();
+    s.type_text("Title Page".into()).unwrap();
+    s.execute("insert.pageBreak".into(), String::new()).unwrap();
+    s.type_text("Table of Contents".into()).unwrap();
+    s.execute("insert.pageBreak".into(), String::new()).unwrap();
+    s.type_text("Chapter 1".into()).unwrap();
+    s.execute("insert.pageBreak".into(), String::new()).unwrap();
+    s.type_text("Chapter 1 Continued".into()).unwrap();
+
+    let v0 = s.document_sections();
+    assert_eq!(v0.pages.len(), 4);
+    assert_eq!(v0.sections.len(), 1);
+
+    // Split before page 3: keeps 4 pages (no stray blank page) across 2 independent sections.
+    let v1 = s.split_section_before_page(3).unwrap();
+    assert_eq!(v1.pages.len(), 4, "splitting at a manual page break should keep 4 pages");
+    assert_eq!(v1.sections.len(), 2);
+    assert_eq!((v1.sections[0].start_page, v1.sections[0].end_page), (1, 2));
+    assert_eq!((v1.sections[1].start_page, v1.sections[1].end_page), (3, 4));
+
+    // Section 1: lowercase Roman i, ii with Different First Page (page 1 hidden, page 2 shows "ii").
+    s.update_section_numbering(0, "lowerRoman".into(), Some(1), true, true, "topRight".into(), false).unwrap();
+    // Section 2: Arabic 1, 2 starting at 1 with Different First Page (page 3 hidden, page 4 shows "2").
+    let v2 = s.update_section_numbering(1, "decimal".into(), Some(1), true, true, "topRight".into(), false).unwrap();
+    assert_eq!(v2.pages.len(), 4);
+    assert_eq!(v2.pages[0].formatted_label, "i");
+    assert!(v2.pages[0].hidden_by_first_page);
+    assert_eq!(v2.pages[0].shown_label, "");
+    assert_eq!(v2.pages[1].formatted_label, "ii");
+    assert!(!v2.pages[1].hidden_by_first_page);
+    assert_eq!(v2.pages[1].shown_label, "ii");
+    assert_eq!(v2.pages[2].formatted_label, "1");
+    assert!(v2.pages[2].hidden_by_first_page);
+    assert_eq!(v2.pages[2].shown_label, "");
+    assert_eq!(v2.pages[3].formatted_label, "2");
+    assert!(!v2.pages[3].hidden_by_first_page);
+    assert_eq!(v2.pages[3].shown_label, "2");
+
+    // Round-trip through real OOXML .docx and verify reloaded session matches identically.
+    let bytes = s.save_bytes("thesis.docx".into()).unwrap();
+    let dir = std::env::temp_dir().join(format!("pagedesk-sec-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("thesis.docx");
+    std::fs::write(&path, bytes).unwrap();
+    let s2 = MobileSession::new();
+    s2.open(path.to_string_lossy().to_string(), None).unwrap();
+    let reloaded = s2.document_sections();
+    assert_eq!(reloaded.sections.len(), 2);
+    assert_eq!(reloaded.pages.len(), 4);
+    assert_eq!(reloaded.pages.iter().map(|p| p.shown_label.as_str()).collect::<Vec<_>>(), vec!["", "ii", "", "2"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dynamic_page_numbering_handles_three_pages_and_merge_and_hide() {
+    let s = MobileSession::new();
+    s.type_text("Page One".into()).unwrap();
+    s.execute("insert.pageBreak".into(), String::new()).unwrap();
+    s.type_text("Page Two".into()).unwrap();
+    s.execute("insert.pageBreak".into(), String::new()).unwrap();
+    s.type_text("Page Three".into()).unwrap();
+
+    // Split before page 2 on a 3-page document.
+    let v1 = s.split_section_before_page(2).unwrap();
+    assert_eq!(v1.pages.len(), 3);
+    assert_eq!(v1.sections.len(), 2);
+    assert_eq!((v1.sections[0].start_page, v1.sections[0].end_page), (1, 1));
+    assert_eq!((v1.sections[1].start_page, v1.sections[1].end_page), (2, 3));
+
+    // Hide section 1, show section 2 starting at 1 at bottomLeft with Page X of Y + numberInDash check.
+    s.update_section_numbering(0, "lowerRoman".into(), Some(1), false, false, "bottomLeft".into(), false).unwrap();
+    let v2 = s.update_section_numbering(1, "decimal".into(), Some(1), false, true, "bottomLeft".into(), true).unwrap();
+    assert_eq!(v2.pages.iter().map(|p| p.shown_label.as_str()).collect::<Vec<_>>(), vec!["", "1", "2"]);
+    assert_eq!(v2.placement, "bottomLeft");
+    assert!(v2.sections[1].include_page_count);
+
+    // Original WordCraft format "- 1 -, - 2 -" works too.
+    let v2b = s.update_section_numbering(1, "numberInDash".into(), Some(1), false, true, "topLeft".into(), false).unwrap();
+    assert_eq!(v2b.pages[1].shown_label, "- 1 -");
+    assert_eq!(v2b.placement, "topLeft");
+
+    // Global placement switch to hide all.
+    let v3 = s.set_page_number_placement("none".into(), None).unwrap();
+    assert_eq!(v3.pages.iter().map(|p| p.shown_label.as_str()).collect::<Vec<_>>(), vec!["", "", ""]);
+
+    // Merge section 2 back into section 1 while preserving all 3 pages.
+    let v4 = s.merge_section_with_previous(1).unwrap();
+    assert_eq!(v4.sections.len(), 1);
+    assert_eq!(v4.pages.len(), 3);
+}

@@ -86,7 +86,7 @@ internal fun shapeName(key: String): String {
 internal const val TEXT_BOX = "textBox"
 
 /** The lines and connectors: straight, elbow and curved, each plain, with an arrow, and with two. */
-private val LINE_ITEMS = listOf("straightConnector", "elbowConnector", "curvedConnector").flatMap { k -> listOf("$k:none", "$k:end", "$k:both") }
+internal val LINE_ITEMS = listOf("straightConnector", "elbowConnector", "curvedConnector").flatMap { k -> listOf("$k:none", "$k:end", "$k:both") }
 
 /** The colours a new shape gets, which the icons show it in. */
 private val SHAPE_FILL = Color(0xFF156082)
@@ -109,9 +109,9 @@ private fun GalleryGroup(name: String, items: List<String>, vm: AppViewModel) {
     }
 }
 
-/** A gallery entry's icon: the shape drawn to fill a 45 dp box, in a new shape's colours. */
+/** A gallery entry's icon: the shape drawn to fill a [iconSize] box, in a new shape's colours. */
 @Composable
-private fun ShapeIcon(key: String) {
+internal fun ShapeIcon(key: String, iconSize: androidx.compose.ui.unit.Dp = 45.dp) {
     val outline = remember(key) {
         if (key == TEXT_BOX || key.contains(':')) null
         else runCatching {
@@ -119,11 +119,12 @@ private fun ShapeIcon(key: String) {
             shapeOutline(key, if (a >= 1f) 100f else 100f * a, if (a >= 1f) 100f / a else 100f)
         }.getOrNull()
     }
-    Canvas(Modifier.size(45.dp)) {
+    val strokeScale = iconSize.value / 45f
+    Canvas(Modifier.size(iconSize)) {
         when {
-            key == TEXT_BOX -> textBoxIcon(1.5.dp.toPx())
-            key.contains(':') -> lineIcon(key.substringBefore(':'), key.substringAfter(':'), 3.1.dp.toPx())
-            outline != null -> presetIcon(outline, 2.4.dp.toPx())
+            key == TEXT_BOX -> textBoxIcon((1.5f * strokeScale).coerceAtLeast(1.1f).dp.toPx())
+            key.contains(':') -> lineIcon(key.substringBefore(':'), key.substringAfter(':'), (3.1f * strokeScale).coerceAtLeast(1.8f).dp.toPx())
+            outline != null -> presetIcon(outline, (2.4f * strokeScale).coerceAtLeast(1.4f).dp.toPx())
         }
     }
 }

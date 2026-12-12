@@ -22,29 +22,39 @@ object WordColors {
 
     private fun pick(light: Long, dark: Long) = Color(if (this.dark) dark else light)
 
-    /** Tab and panel titles, their icons, the selection. */
-    val Accent get() = pick(0xFF3B5BDB, 0xFF7C93F0)
+    /** Tab and panel titles, their icons, the selection (PageDesk Desk Suite Blue). */
+    val Accent get() = pick(0xFF1B5EC9, 0xFF5B97FF)
 
     /** Small coloured parts of icons (list bullets, the strip's more arrow). */
-    val AccentLight get() = pick(0xFF4C6EF5, 0xFF7C93F0)
-    val AccentDisabled get() = pick(0xFF99A7E1, 0xFF4A5583)
+    val AccentLight get() = pick(0xFF2B6FD9, 0xFF7CACFF)
+    val AccentDisabled get() = pick(0xFF93B3E8, 0xFF3E5580)
+
+    /** PageDesk Home & Tablet surface tokens. */
+    val HomeBg get() = pick(0xFFF3F5F9, 0xFF14171D)
+    val CardSurface get() = pick(0xFFFFFFFF, 0xFF1D212A)
+    val SurfaceElevated get() = pick(0xFFEEF2F8, 0xFF252B36)
+    val CardBorder get() = pick(0xFFD9E1EC, 0xFF323948)
+    val AccentSoft get() = pick(0xFFE3EEFF, 0xFF223557)
+    val DeskHeader get() = pick(0xFF164EA8, 0xFF17253D)
+    val FavoriteGold = Color(0xFFF59E0B)
+    val MutedText get() = pick(0xFF5A6578, 0xFF9AA5B8)
 
     /** The tab list: its rows, the current tab's row, and their labels. */
-    val PopupFill get() = pick(0xFF3B5BDB, 0xFF212121)
+    val PopupFill get() = pick(0xFF1B5EC9, 0xFF212121)
     val PopupCurrent get() = pick(0xFFF3F3F3, 0xFF000000)
     val OnPopup = Color(0xFFFFFFFF)
-    val OnPopupCurrent get() = pick(0xFF2B44A8, 0xFF5B84EC)
+    val OnPopupCurrent get() = pick(0xFF164EA8, 0xFF5B97FF)
 
     /** The palette header's Tell Me, Undo and Redo. */
-    val HeaderIcon get() = pick(0xFF3B5BDB, 0xFFCACACA)
+    val HeaderIcon get() = pick(0xFF1B5EC9, 0xFFCACACA)
 
     /**
      * The palette header's tab-switch arrows, collapse arrow and Back: the accent in light; in
      * dark white, light grey and grey, as the phone app draws them.
      */
-    val SwitchIcon get() = pick(0xFF3B5BDB, 0xFFFFFFFF)
-    val CollapseIcon get() = pick(0xFF2B44A8, 0xFFE8E8E8)
-    val BackIcon get() = pick(0xFF3B5BDB, 0xFF6E6E6E)
+    val SwitchIcon get() = pick(0xFF1B5EC9, 0xFFFFFFFF)
+    val CollapseIcon get() = pick(0xFF164EA8, 0xFFE8E8E8)
+    val BackIcon get() = pick(0xFF1B5EC9, 0xFF6E6E6E)
     val HeaderIconDisabled get() = pick(0xFF99A7E1, 0xFF575757)
 
     /** Bottom sheets (the header's overflow). */

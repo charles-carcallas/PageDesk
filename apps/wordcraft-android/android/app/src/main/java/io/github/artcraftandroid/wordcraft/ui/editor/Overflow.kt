@@ -99,13 +99,11 @@ fun OverflowSheet(vm: AppViewModel, visible: Boolean, onSaveAs: () -> Unit, modi
                     close()
                     onSaveAs()
                 }
-                // in a dark theme the pages can be shown light (and back)
-                if (WordColors.dark) {
-                    val light = vm.lightBackground
-                    OverflowRow(if (light) "Switch to Dark Background" else "Switch to Light Background", LucideIcons.SunMoon.glyph()) {
-                        close()
-                        vm.lightBackground = !light
-                    }
+                // switch pages between dark and light independently of the app theme
+                val themeDark = WordColors.dark
+                OverflowRow(if (vm.pagesDark) "Switch to Light Page" else "Switch to Dark Page", LucideIcons.SunMoon.glyph()) {
+                    close()
+                    vm.toggleDarkPages(themeDark)
                 }
                 if (editing) {
                     OverflowRow("Read Aloud", LucideIcons.AudioLines.glyph()) {
@@ -182,31 +180,77 @@ internal fun SmallSwitch(on: Boolean, modifier: Modifier = Modifier) {
 @Composable
 fun SettingsScreen(vm: AppViewModel, engineVersion: String) {
     androidx.activity.compose.BackHandler { vm.closeSettings() }
-    var picking by remember { androidx.compose.runtime.mutableStateOf(false) }
-    Column(Modifier.fillMaxSize().background(WordColors.StatusBand).statusBarsPadding().background(WordColors.SettingsBack).navigationBarsPadding()) {
+    Column(Modifier.fillMaxSize().background(WordColors.StatusBand).statusBarsPadding().background(WordColors.HomeBg).navigationBarsPadding()) {
         Row(Modifier.fillMaxWidth().height(56.dp).background(WordColors.Bar), verticalAlignment = Alignment.CenterVertically) {
             BarButton(LucideIcons.ArrowLeft.glyph(), WordColors.OnBar, { vm.closeSettings() }, width = 56.dp, height = 56.dp)
             Text("Settings", color = WordColors.OnBar, fontSize = 20.sp, modifier = Modifier.padding(start = 16.dp))
         }
-        Column(Modifier.verticalScroll(rememberScrollState())) {
+        SettingsContent(vm, engineVersion, Modifier.weight(1f).fillMaxWidth())
+    }
+}
+
+/**
+ * Reusable PageDesk settings body: shared by the standalone [SettingsScreen] (opened from the
+ * editor) and the integrated Settings tab on the Start screen.
+ */
+@Composable
+fun SettingsContent(vm: AppViewModel, engineVersion: String, modifier: Modifier = Modifier) {
+    var picking by remember { androidx.compose.runtime.mutableStateOf(false) }
+    Column(
+        modifier
+            .background(WordColors.HomeBg)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 16.dp),
+    ) {
+        Text(
+            "PageDesk Settings",
+            color = WordColors.OnPill,
+            fontSize = 22.sp,
+            fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+        )
+        Text(
+            "All preferences and documents stay locally on your device — offline and private.",
+            color = WordColors.MutedText,
+            fontSize = 13.sp,
+            modifier = Modifier.padding(top = 4.dp, bottom = 14.dp),
+        )
+
+        SettingsCard {
             SettingsSection("Display Preferences")
             SettingsItem("Theme", THEMES[vm.themeChoice] ?: "System Default") { picking = true }
             SettingsLine()
-            SettingsSection("General")
-            SettingsSwitch("Default View", "Start WordCraft in Mobile View", vm.startInMobileView, vm::chooseStartInMobileView)
-            SettingsSwitch("AutoSave", "Automatically save files", vm.autoSaveOn, vm::chooseAutoSave)
+            SettingsSwitch("Default View", "Start PageDesk in Mobile Reflow View (off = Print View)", vm.startInMobileView, vm::chooseStartInMobileView)
             SettingsLine()
-            SettingsSection("About")
-            SettingsItem("WordCraft", "Version $engineVersion")
-            Text(
-                "An open-source word processor for Android, built on the WordCraft engine. It is not affiliated with or endorsed by Microsoft; Word is a trademark of Microsoft.",
-                color = WordColors.SettingsValue,
-                fontSize = 14.sp,
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-            )
-            SettingsItem("Open material", OPEN_MATERIAL.joinToString("\n"))
-            Spacer(Modifier.height(24.dp))
+            SettingsSwitch("Show Ruler by Default", "Display the horizontal ruler in tablet Print View", vm.showRulerByDefault, vm::chooseShowRulerByDefault)
+            SettingsLine()
+            SettingsSwitch("Show Gridlines by Default", "Display alignment gridlines on document pages", vm.showGridlinesByDefault, vm::chooseShowGridlinesByDefault)
         }
+
+        Spacer(Modifier.height(14.dp))
+
+        SettingsCard {
+            SettingsSection("Editing & Saving")
+            SettingsSwitch("AutoSave", "Automatically save changes to your document", vm.autoSaveOn, vm::chooseAutoSave)
+            SettingsLine()
+            SettingsItem("Hardware Keyboard Shortcuts", "Ctrl+B/I/U formatting · Ctrl+Z/Y undo/redo · Ctrl+S save · Ctrl+F find")
+        }
+
+        Spacer(Modifier.height(14.dp))
+
+        SettingsCard {
+            SettingsSection("About PageDesk · Desk Suite")
+            SettingsItem("PageDesk (Desk Suite)", "Engine version $engineVersion · MIT OR Apache-2.0")
+            Text(
+                "An open-source tablet word processor for Android built on WordCraft (by storytold & the ArtCraft Team). Not affiliated with or endorsed by Microsoft; Word is a trademark of Microsoft Corporation.",
+                color = WordColors.SettingsValue,
+                fontSize = 13.sp,
+                lineHeight = 19.sp,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            )
+            SettingsLine()
+            SettingsItem("Open-source material & licences", OPEN_MATERIAL.joinToString("\n"))
+        }
+        Spacer(Modifier.height(24.dp))
     }
     if (picking) {
         androidx.compose.material3.AlertDialog(
@@ -242,11 +286,25 @@ fun SettingsScreen(vm: AppViewModel, engineVersion: String) {
     }
 }
 
+@Composable
+private fun SettingsCard(content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(WordColors.CardSurface)
+            .padding(vertical = 6.dp),
+        content = content,
+    )
+}
+
 /** The themes Settings offers. */
 private val THEMES = linkedMapOf("system" to "System Default", "light" to "Light", "dark" to "Dark")
 
-/** What WordCraft ships with that others made, and their licences. */
+/** What PageDesk ships with that others made, and their licences. */
 private val OPEN_MATERIAL = listOf(
+    "WordCraft engine & WordCraft for Android (storytold, ArtCraft Team): MIT OR Apache-2.0",
+    "UniFFI bindings generator (Mozilla): MPL-2.0",
     "Inter typeface: SIL Open Font License 1.1",
     "Lucide icons: ISC License",
     "Carlito and Caladea typefaces: SIL Open Font License 1.1",
@@ -258,32 +316,40 @@ private val OPEN_MATERIAL = listOf(
 
 @Composable
 private fun SettingsSection(title: String) {
-    Text(title, color = WordColors.Accent, fontSize = 16.sp, modifier = Modifier.fillMaxWidth().padding(start = 10.dp, top = 14.dp, bottom = 6.dp))
+    Text(
+        title,
+        color = WordColors.Accent,
+        fontSize = 14.sp,
+        fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+        modifier = Modifier.fillMaxWidth().padding(start = 12.dp, top = 8.dp, bottom = 4.dp),
+    )
 }
 
 @Composable
 private fun SettingsLine() {
-    Box(Modifier.fillMaxWidth().padding(top = 8.dp).height(1.dp).background(WordColors.BarEdge))
+    Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp).height(1.dp).background(WordColors.CardBorder))
 }
 
 /** An item: its title over its value; tappable when [onClick] is given. */
 @Composable
 private fun SettingsItem(title: String, value: String, onClick: (() -> Unit)? = null) {
-    Column(Modifier.fillMaxWidth().then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier).padding(horizontal = 10.dp, vertical = 8.dp)) {
+    Column(Modifier.fillMaxWidth().then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier).padding(horizontal = 12.dp, vertical = 8.dp)) {
         Text(title, color = WordColors.OnSettings, fontSize = 15.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Medium)
-        Text(value, color = WordColors.SettingsValue, fontSize = 14.sp, modifier = Modifier.padding(top = 4.dp))
+        Text(value, color = WordColors.SettingsValue, fontSize = 13.sp, lineHeight = 18.sp, modifier = Modifier.padding(top = 3.dp))
     }
 }
 
-/** A switch: the group's title, what it does, then On or Off beside the switch. */
+/** A switch: title + subtitle beside the switch. */
 @Composable
 private fun SettingsSwitch(title: String, what: String, on: Boolean, onChange: (Boolean) -> Unit) {
-    Column(Modifier.fillMaxWidth().clickable { onChange(!on) }.padding(horizontal = 10.dp, vertical = 8.dp)) {
-        Text(title, color = WordColors.OnSettings, fontSize = 15.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Medium)
-        Text(what, color = WordColors.OnSettings, fontSize = 14.sp, modifier = Modifier.padding(start = 5.dp, top = 14.dp))
-        Row(Modifier.padding(start = 5.dp, top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(if (on) "On" else "Off", color = WordColors.SettingsValue, fontSize = 14.sp, modifier = Modifier.width(56.dp))
-            SmallSwitch(on)
+    Row(
+        Modifier.fillMaxWidth().clickable { onChange(!on) }.padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, color = WordColors.OnSettings, fontSize = 15.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Medium)
+            Text(what, color = WordColors.SettingsValue, fontSize = 13.sp, modifier = Modifier.padding(top = 2.dp))
         }
+        SmallSwitch(on)
     }
 }

@@ -139,6 +139,10 @@ pub enum LineEnd {
 pub struct Line {
     pub top: f32,
     pub height: f32,
+    /// Height used when testing whether this line fits above the page bottom margin: for
+    /// `LineSpacing::Multiple(m > 1.0)` without a document grid, excludes the trailing
+    /// inter-line gap below the descent (matching Microsoft Word).
+    pub fit_height: f32,
     pub baseline: f32,
     /// Cluster index range.
     pub c0: usize,
@@ -1780,6 +1784,8 @@ fn break_lines(pl: &mut ParaLayout, env: &ParaEnv, mark_style: u32, level: Optio
         let mut leaders = Vec::new();
         let mut last_break: Option<usize> = None; // cluster index after which we may break
         let mut last_plain: Option<(usize, f32)> = None; // last non-hyphen break and the x after it
+        let mut last_unshrunk: Option<usize> = None; // last break whose content fits without shrinking spaces
+        let mut last_ink_x = line_start_x; // rightmost x after a non-space, non-marker cluster
         // After `hyph_limit` hyphenated lines in a row this one may not end with a hyphen.
         let hyph_ok = hyph_limit == 0 || lines.iter().rev().take_while(|l| l.hyphen.is_some()).count() < hyph_limit;
         let mut end = LineEnd::Para;
@@ -1805,17 +1811,13 @@ fn break_lines(pl: &mut ParaLayout, env: &ParaEnv, mark_style: u32, level: Optio
                     has_tab = true;
                     resolve_tab(pl, &mut pending_tab, &mut xs, c0, x, &mut x);
                     let stop = next_tab(x, tabs, default_tab, hanging_at);
-                    xs.push(x);
                     if stop.pos > right_edge + 0.01 && j > c0 && stop.align == TabAlign::Left {
-                        // Tab past the right indent wraps (Word moves it to the next line).
-                        if let Some(c) = pl.clusters.get_mut(j) {
-                            c.adv = 0.0;
-                        }
-                        x = right_edge.max(x);
-                        last_break = Some(j);
-                        j += 1;
-                        continue;
+                        // Tab past the right indent wraps to the start of the next line (measured
+                        // in Word, including trailing tabs at the end of a paragraph).
+                        end = LineEnd::Wrap;
+                        break;
                     }
+                    xs.push(x);
                     match stop.align {
                         TabAlign::Left | TabAlign::Bar | TabAlign::Clear => {
                             let w = (stop.pos - x).max(0.0);
@@ -1871,7 +1873,20 @@ fn break_lines(pl: &mut ParaLayout, env: &ParaEnv, mark_style: u32, level: Optio
                 {
                     last_break = Some(pj);
                 }
-                if let Some(bk) = last_break.filter(|bk| *bk >= c0) {
+                if let Some(mut bk) = last_break.filter(|bk| *bk >= c0) {
+                    if shrink_spaces
+                        && !has_tab
+                        && let Some(ubk) = last_unshrunk.filter(|u| *u >= c0 && *u < bk)
+                    {
+                        let hyph_w = if pl.hyph_after.binary_search(&(bk as u32)).is_ok() {
+                            pl.clusters.get(bk).map(|c| hyphen_glyph(pl, c.style, &mut hcache).2).unwrap_or(0.0)
+                        } else {
+                            0.0
+                        };
+                        if !prefer_shrunk_break(pl, &xs, c0, ubk, bk, right_edge, hyph_w) {
+                            bk = ubk;
+                        }
+                    }
                     xs.truncate(bk + 1 - c0);
                     j = bk + 1;
                     // Recompute x for the kept clusters.
@@ -1899,6 +1914,8 @@ fn break_lines(pl: &mut ParaLayout, env: &ParaEnv, mark_style: u32, level: Optio
             x += c.adv;
             if c.kind == ClKind::Space {
                 space_w += c.adv;
+            } else if c.kind != ClKind::Marker {
+                last_ink_x = x;
             }
             // Decimal/center/right tab: shift pending text as it grows.
             if let Some((tj, stop, tx)) = pending_tab {
@@ -1955,11 +1972,36 @@ fn break_lines(pl: &mut ParaLayout, env: &ParaEnv, mark_style: u32, level: Optio
                 if !hyph {
                     last_break = Some(j);
                     last_plain = Some((j, x));
-                } else if hyph_ok && x + hyphen_glyph(pl, c.style, &mut hcache).2 <= right_edge + shrink + 0.01 {
-                    last_break = Some(j);
+                    if last_ink_x <= right_edge + 0.01 {
+                        last_unshrunk = Some(j);
+                    }
+                } else if hyph_ok {
+                    let hw = hyphen_glyph(pl, c.style, &mut hcache).2;
+                    if x + hw <= right_edge + shrink + 0.01 {
+                        last_break = Some(j);
+                        if last_ink_x + hw <= right_edge + 0.01 {
+                            last_unshrunk = Some(j);
+                        }
+                    }
                 }
             }
             j += 1;
+        }
+        // If the paragraph (or break) ended on a line that only fit by shrinking spaces, apply
+        // the same Word 2013+ stretch-vs-shrink preference against the last unshrunk break.
+        if !skip
+            && end != LineEnd::Wrap
+            && shrink_spaces
+            && !has_tab
+            && j > c0
+            && last_ink_x > right_edge + 0.01
+            && let Some(ubk) = last_unshrunk.filter(|u| *u >= c0 && *u + 1 < j)
+            && !prefer_shrunk_break(pl, &xs, c0, ubk, j - 1, right_edge, 0.0)
+        {
+            end = LineEnd::Wrap;
+            xs.truncate(ubk + 1 - c0);
+            j = ubk + 1;
+            x = xs.last().copied().unwrap_or(line_start_x) + pl.clusters.get(ubk).map(|c| c.adv).unwrap_or(0.0);
         }
         if skip {
             skipped += 1;
@@ -2182,9 +2224,15 @@ fn break_lines(pl: &mut ParaLayout, env: &ParaEnv, mark_style: u32, level: Optio
         if first_x0.is_none() {
             first_x0 = xs.first().copied();
         }
+        let fit_height = if !centred && matches!(rp.line_spacing, LineSpacing::Multiple(m) if m > 1.0) {
+            ((baseline - top) + desc).min(height)
+        } else {
+            height
+        };
         let mut line = Line {
             top,
             height,
+            fit_height,
             baseline,
             c0,
             c1,
@@ -2228,10 +2276,17 @@ fn break_lines(pl: &mut ParaLayout, env: &ParaEnv, mark_style: u32, level: Optio
                 };
                 let x0 = rp.indent_left;
                 let (x0, left, right) = if rtl_para { (width - x0, width - base_right, width - x0) } else { (x0, x0, base_right) };
+                let base = top + if grid.is_some() { h - desc } else { baseline_offset(rp.line_spacing, asc, h, desc) };
+                let fit_height = if grid.is_none() && matches!(rp.line_spacing, LineSpacing::Multiple(m) if m > 1.0) {
+                    ((base - top) + desc).min(h)
+                } else {
+                    h
+                };
                 lines.push(Line {
                     top,
                     height: h,
-                    baseline: top + if grid.is_some() { h - desc } else { baseline_offset(rp.line_spacing, asc, h, desc) },
+                    fit_height,
+                    baseline: base,
                     c0: n,
                     c1: n,
                     xs: vec![x0],
@@ -2284,7 +2339,9 @@ fn break_lines(pl: &mut ParaLayout, env: &ParaEnv, mark_style: u32, level: Optio
 fn even_row(row: &mut [Line]) -> f32 {
     let h = row.iter().map(|l| l.height).fold(0.0f32, f32::max);
     for l in row {
-        l.baseline += h - l.height;
+        let dh = h - l.height;
+        l.baseline += dh;
+        l.fit_height = (l.fit_height + dh).min(h);
         l.height = h;
     }
     h
@@ -2424,8 +2481,58 @@ fn row_spans(exclusions: &[Exclusion], top: f32, h: f32, lo: f32, hi: f32) -> Re
 const HYPHENATION_ZONE: f32 = wordcraft_doc::DEFAULT_HYPHENATION_ZONE;
 
 /// How much of their width the spaces of a justified line may give up to fit more text (Word
-/// 2013+, compatibility mode 15).
-const MAX_SPACE_SHRINK: f32 = 0.2;
+/// 2013+, compatibility mode 15: spaces compress down to 75% of their natural width).
+const MAX_SPACE_SHRINK: f32 = 0.25;
+
+/// Word 2013+ (compatibility mode 15) prefers shrinking a justified line to pull one more word
+/// onto it only when expanding the shorter unshrunk line would distort spaces by more than twice
+/// the shrink fraction (`stretch_ratio > SHRINK_PENALTY * shrink_ratio`), measured on Word.
+const SHRINK_PENALTY: f32 = 2.0;
+
+/// Content end (excluding trailing spaces and markers) and total interior space width for `c0..=bk`.
+fn line_end_and_inner_spaces(pl: &ParaLayout, xs: &[f32], c0: usize, bk: usize) -> (f32, f32) {
+    let mut content_end = xs.first().copied().unwrap_or(0.0);
+    for k in (c0..=bk).rev() {
+        let Some(c) = pl.clusters.get(k) else { continue };
+        if !matches!(c.kind, ClKind::Space | ClKind::Marker | ClKind::LineBreak | ClKind::PageBreak | ClKind::ColumnBreak) {
+            if let Some(&cx) = xs.get(k - c0) {
+                content_end = cx + c.adv;
+            }
+            break;
+        }
+    }
+    let mut inner_spaces = 0.0f32;
+    for k in c0..=bk {
+        let Some(c) = pl.clusters.get(k) else { continue };
+        if c.kind == ClKind::Space && xs.get(k - c0).copied().unwrap_or(f32::MAX) < content_end - 0.01 {
+            inner_spaces += c.adv;
+        }
+    }
+    (content_end, inner_spaces)
+}
+
+/// Whether breaking at `shrunk_bk` (by compressing spaces) is preferred over breaking earlier at
+/// `unshrunk_bk` (by expanding spaces) under Word 2013+'s justified line-breaking rule.
+fn prefer_shrunk_break(pl: &ParaLayout, xs: &[f32], c0: usize, unshrunk_bk: usize, shrunk_bk: usize, right_edge: f32, hyph_w: f32) -> bool {
+    let (end_s, sp_s) = line_end_and_inner_spaces(pl, xs, c0, shrunk_bk);
+    let overflow = (end_s + hyph_w) - right_edge;
+    if overflow <= 0.01 {
+        return true;
+    }
+    if sp_s <= 0.0 {
+        return false;
+    }
+    let shrink_ratio = overflow / sp_s;
+    if shrink_ratio > MAX_SPACE_SHRINK + 1e-4 {
+        return false;
+    }
+    let (end_u, sp_u) = line_end_and_inner_spaces(pl, xs, c0, unshrunk_bk);
+    if sp_u <= 0.0 {
+        return true;
+    }
+    let stretch_ratio = (right_edge - end_u).max(0.0) / sp_u;
+    stretch_ratio > SHRINK_PENALTY * shrink_ratio
+}
 
 /// Take `-slack` (an overflow) out of the line's inner spaces, in proportion to their widths and
 /// never more than [`MAX_SPACE_SHRINK`] of them. Trailing spaces hang and are left alone.

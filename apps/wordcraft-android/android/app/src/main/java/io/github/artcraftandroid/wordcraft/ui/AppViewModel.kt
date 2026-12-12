@@ -3,6 +3,8 @@ package io.github.artcraftandroid.wordcraft.ui
 import android.app.Application
 import android.net.Uri
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
@@ -66,7 +68,7 @@ private const val TELL_ME_RECENT = 5
 private const val MAX_PLACES = 100
 
 /** The action of a home-screen shortcut to a document ([AppViewModel.pinToHome]); its data is the document's URI. */
-const val ACTION_OPEN_PINNED = "io.github.artcraftandroid.wordcraft.action.OPEN_PINNED"
+const val ACTION_OPEN_PINNED = "com.desksuite.pagedesk.action.OPEN_PINNED"
 
 /** The app's state: which screen shows, the open document, and the engine's view of it. */
 class AppViewModel(app: Application) : AndroidViewModel(app) {
@@ -96,6 +98,100 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var panels by mutableStateOf<List<String>>(emptyList())
         private set
+
+    // Tablet Ribbon, Ruler, Gridlines & Dynamic Page Numbering state (active on >= 600dp screens)
+
+    var tabletMode by mutableStateOf(false)
+    var ribbonTab by mutableStateOf("Home")
+    var ribbonCollapsed by mutableStateOf(false)
+    var showRuler by mutableStateOf(true)
+    var showGridlines by mutableStateOf(false)
+    var pageNumberDialogOpen by mutableStateOf(false)
+    var wordCountDialogOpen by mutableStateOf(false)
+    var sectionsView by mutableStateOf<io.github.artcraftandroid.wordcraft.core.DocumentSectionsView?>(null)
+        private set
+
+    fun ensureFontsLoaded() {
+        if (fonts.isEmpty()) loadLists()
+    }
+
+    fun loadSections() = withEngine { e ->
+        sectionsView = e.command { documentSections() }
+    }
+
+    fun openPageNumberDialog() {
+        pageNumberDialogOpen = true
+        loadSections()
+    }
+
+    fun updateSectionNumbering(
+        sectionIndex: Int,
+        format: String,
+        start: Int?,
+        titlePage: Boolean,
+        showNumbers: Boolean,
+        position: String,
+        includePageCount: Boolean = false,
+    ) = withEngine { e ->
+        sectionsView = e.command {
+            updateSectionNumbering(
+                sectionIndex.toUInt(),
+                format,
+                start?.coerceAtLeast(0)?.toUInt(),
+                titlePage,
+                showNumbers,
+                position,
+                includePageCount,
+            )
+        }
+        refresh(e)
+    }
+
+    fun setPageNumberPlacement(position: String, includePageCount: Boolean? = null) = withEngine { e ->
+        sectionsView = e.command { setPageNumberPlacement(position, includePageCount) }
+        refresh(e)
+    }
+
+    fun splitSectionBeforePage(physicalPage: Int) = withEngine { e ->
+        sectionsView = e.command { splitSectionBeforePage(physicalPage.toUInt()) }
+        refresh(e)
+    }
+
+    fun mergeSectionWithPrevious(sectionIndex: Int) = withEngine { e ->
+        sectionsView = e.command { mergeSectionWithPrevious(sectionIndex.toUInt()) }
+        refresh(e)
+    }
+
+    fun toggleShowMarks() {
+        command("view.marks")
+    }
+
+    fun stepIndent(deltaLeftPt: Float = 0f, deltaRightPt: Float = 0f) {
+        val f = format
+        val left = ((f?.indentLeft ?: 0f) + deltaLeftPt).coerceIn(0f, 360f)
+        val right = ((f?.indentRight ?: 0f) + deltaRightPt).coerceIn(0f, 360f)
+        val p = JSONObject()
+        if (deltaLeftPt != 0f) p.put("left", left.toDouble())
+        if (deltaRightPt != 0f) p.put("right", right.toDouble())
+        command("para.indents", p.toString())
+    }
+
+    fun stepParaSpacing(deltaBeforePt: Float = 0f, deltaAfterPt: Float = 0f) {
+        val f = format
+        val before = ((f?.spaceBefore ?: 0f) + deltaBeforePt).coerceIn(0f, 240f)
+        val after = ((f?.spaceAfter ?: 0f) + deltaAfterPt).coerceIn(0f, 240f)
+        val p = JSONObject()
+        if (deltaBeforePt != 0f) p.put("before", before.toDouble())
+        if (deltaAfterPt != 0f) p.put("after", after.toDouble())
+        command("para.spacing", p.toString())
+    }
+
+    /** On tablets, ensure an opened document switches to Print View & Editing mode with the Ribbon ready. */
+    fun enterTabletEditingIfNeeded() {
+        if (!tabletMode) return
+        if (viewMode == ViewMode.Mobile) toggleMobileView()
+        if (!editing) startEditing()
+    }
 
     /** The colour the split Highlight and Font Color buttons apply. */
     /** White until a highlight colour is picked: the split button then applies yellow. */
@@ -137,6 +233,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var keyboardRequests by mutableStateOf(0)
         private set
 
+    /** Bumped only when user input, tapping, or navigation explicitly moves/edits at the caret. */
+    var caretRevealTick by mutableIntStateOf(0)
+        private set
+
+    /** Wall-clock timestamp (uptimeMillis) of the most recent explicit caret interaction (tap/edit). */
+    var lastCaretActionMs by mutableLongStateOf(0L)
+        private set
+
     /** The reflow width (points) Mobile View was laid out for. */
     private var mobileWidth = 0f
 
@@ -165,6 +269,145 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             withContext(Dispatchers.IO) { recentFiles.remove(uri) }
             loadRecent()
+        }
+    }
+
+    /** Star or unstar a recent document so it appears under Favorites on the Home screen. */
+    fun toggleFavorite(uri: String) {
+        viewModelScope.launch {
+            recent = withContext(Dispatchers.IO) { recentFiles.toggleFavorite(uri) }
+        }
+    }
+
+    // Pinned Folder Browser (Browse panel on the Home screen)
+
+    private val pinnedFoldersStore = io.github.artcraftandroid.wordcraft.engine.PinnedFolders(java.io.File(app.filesDir, "folders.json"))
+
+    var pinnedFolders by mutableStateOf<List<io.github.artcraftandroid.wordcraft.engine.PinnedFolder>>(emptyList())
+        private set
+    var activeFolder by mutableStateOf<io.github.artcraftandroid.wordcraft.engine.PinnedFolder?>(null)
+        private set
+    var folderTrail by mutableStateOf<List<io.github.artcraftandroid.wordcraft.engine.FolderCrumb>>(emptyList())
+        private set
+    var folderEntries by mutableStateOf<List<io.github.artcraftandroid.wordcraft.engine.FolderEntry>>(emptyList())
+        private set
+    var folderLoading by mutableStateOf(false)
+        private set
+    var folderError by mutableStateOf<String?>(null)
+        private set
+
+    fun loadPinnedFolders() {
+        viewModelScope.launch {
+            pinnedFolders = withContext(Dispatchers.IO) { pinnedFoldersStore.list() }
+        }
+    }
+
+    /** Pin a folder chosen via `OpenDocumentTree` and immediately open it in the Browse list. */
+    fun pinFolder(treeUri: Uri) {
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            val rootId = runCatching { android.provider.DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+            if (rootId == null) {
+                message = "That folder can't be accessed. Choose a subfolder inside Documents."
+                return@launch
+            }
+            val (name, subtitle) = withContext(Dispatchers.IO) {
+                io.github.artcraftandroid.wordcraft.engine.PinnedFolders.resolveFolderMeta(ctx, treeUri)
+            }
+            val folder = io.github.artcraftandroid.wordcraft.engine.PinnedFolder(
+                treeUri = treeUri.toString(),
+                name = name,
+                subtitle = subtitle,
+                added = System.currentTimeMillis(),
+            )
+            pinnedFolders = withContext(Dispatchers.IO) { pinnedFoldersStore.pin(folder) }
+            folderError = null
+            openFolder(folder)
+        }
+    }
+
+    /** Remove a pinned folder and release its persisted SAF permission. */
+    fun unpinFolder(treeUri: String) {
+        if (activeFolder?.treeUri == treeUri) closeFolder()
+        viewModelScope.launch {
+            pinnedFolders = withContext(Dispatchers.IO) { pinnedFoldersStore.unpin(treeUri) }
+            runCatching {
+                getApplication<Application>().contentResolver.releasePersistableUriPermission(
+                    Uri.parse(treeUri),
+                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                )
+            }
+        }
+    }
+
+    /** Open [folder] in the Home screen's Folder Browser. */
+    fun openFolder(folder: io.github.artcraftandroid.wordcraft.engine.PinnedFolder) {
+        val treeUri = Uri.parse(folder.treeUri)
+        val rootId = runCatching { android.provider.DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+        if (rootId == null) {
+            folderError = "This folder can no longer be accessed."
+            return
+        }
+        activeFolder = folder
+        folderTrail = listOf(io.github.artcraftandroid.wordcraft.engine.FolderCrumb(rootId, folder.name))
+        loadFolderChildren(treeUri, rootId)
+    }
+
+    /** Return from Folder Browser back to Recent / Favorites. */
+    fun closeFolder() {
+        activeFolder = null
+        folderTrail = emptyList()
+        folderEntries = emptyList()
+        folderLoading = false
+        folderError = null
+    }
+
+    /** Step into subfolder [entry] or open a supported document in the editor. */
+    fun openFolderEntry(entry: io.github.artcraftandroid.wordcraft.engine.FolderEntry) {
+        val folder = activeFolder ?: return
+        if (entry.isDirectory) {
+            folderTrail = folderTrail + io.github.artcraftandroid.wordcraft.engine.FolderCrumb(entry.documentId, entry.name)
+            loadFolderChildren(Uri.parse(folder.treeUri), entry.documentId)
+        } else {
+            open(Uri.parse(entry.uri), writable = true)
+        }
+    }
+
+    /** Navigate directly to breadcrumb index [index] inside the active folder. */
+    fun navigateFolderTo(index: Int) {
+        val folder = activeFolder ?: return
+        if (index !in folderTrail.indices) return
+        folderTrail = folderTrail.take(index + 1)
+        loadFolderChildren(Uri.parse(folder.treeUri), folderTrail.last().documentId)
+    }
+
+    /** Go up one subfolder level, or close the folder browser if already at its root. */
+    fun navigateFolderUp() {
+        if (folderTrail.size > 1) navigateFolderTo(folderTrail.lastIndex - 1) else closeFolder()
+    }
+
+    fun refreshActiveFolder() {
+        val folder = activeFolder ?: return
+        val current = folderTrail.lastOrNull() ?: return
+        loadFolderChildren(Uri.parse(folder.treeUri), current.documentId)
+    }
+
+    private fun loadFolderChildren(treeUri: Uri, parentDocumentId: String) {
+        folderLoading = true
+        folderError = null
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    io.github.artcraftandroid.wordcraft.engine.PinnedFolders.listChildren(ctx, treeUri, parentDocumentId)
+                }
+            }
+            if (activeFolder?.treeUri != treeUri.toString()) return@launch
+            folderLoading = false
+            result.onSuccess { folderEntries = it }.onFailure {
+                folderEntries = emptyList()
+                folderError = "PageDesk no longer has permission to read this folder."
+            }
         }
     }
 
@@ -210,9 +453,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         loadRecent()
+        loadPinnedFolders()
         DocumentFiles.clearCache(app)
         viewModelScope.launch {
-            engineAsync.await().onSuccess { engine = it }.onFailure { message = "WordCraft couldn't start: ${it.userMessage}" }
+            engineAsync.await().onSuccess { engine = it }.onFailure { message = "PageDesk couldn't start: ${it.userMessage}" }
         }
     }
 
@@ -528,6 +772,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var autoSaveOn by mutableStateOf(prefs.getBoolean("autoSave", true))
         private set
 
+    /** Show the horizontal Ruler in Print View by default on tablets. */
+    var showRulerByDefault by mutableStateOf(prefs.getBoolean("showRulerByDefault", true))
+        private set
+
+    /** Show page alignment Gridlines in Print View by default. */
+    var showGridlinesByDefault by mutableStateOf(prefs.getBoolean("showGridlinesByDefault", false))
+        private set
+
     fun chooseTheme(choice: String) {
         themeChoice = choice
         prefs.edit().putString("theme", choice).apply()
@@ -536,6 +788,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun chooseStartInMobileView(on: Boolean) {
         startInMobileView = on
         prefs.edit().putBoolean("startMobileView", on).apply()
+    }
+
+    fun chooseShowRulerByDefault(on: Boolean) {
+        showRulerByDefault = on
+        prefs.edit().putBoolean("showRulerByDefault", on).apply()
+    }
+
+    fun chooseShowGridlinesByDefault(on: Boolean) {
+        showGridlinesByDefault = on
+        prefs.edit().putBoolean("showGridlinesByDefault", on).apply()
     }
 
     /** Display for Review: kept for every document from now on, as the reference keeps it. */
@@ -710,8 +972,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Hand the selected object's alt text and whether it is decorative to [onResult]. */
     fun objectAlt(onResult: (io.github.artcraftandroid.wordcraft.core.ObjectAlt?) -> Unit) = withEngine { e -> onResult(e.command { objectAlt() }) }
 
-    /** In a dark theme, the pages shown light instead (Switch to Light Background). */
-    var lightBackground by mutableStateOf(false)
+    /**
+     * Explicit user override for dark page rendering (`null` = follow the app theme [WordColors.dark],
+     * `true` = force Dark Page even in light theme, `false` = force Light Page even in dark theme).
+     */
+    var darkPageOverride by mutableStateOf<Boolean?>(null)
+        private set
+
+    fun effectiveDarkPages(themeDark: Boolean): Boolean = darkPageOverride ?: themeDark
+
+    fun toggleDarkPages(themeDark: Boolean) {
+        val next = !effectiveDarkPages(themeDark)
+        darkPageOverride = if (next == themeDark) null else next
+        setDarkPages(next)
+    }
 
     /** Closing with changes AutoSave won't keep: ask whether to save them first. */
     var confirmClose by mutableStateOf(false)
@@ -915,7 +1189,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (text != null) execute("review.applySuggestion", JSONObject().put("text", text).toString()) else execute("review.ignoreAll", "")
             }
         }
-        refresh(e)
+        refresh(e, revealCaret = true)
         loadIssues()
     }
 
@@ -945,7 +1219,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun editObjectText() = withEngine { e ->
         contextBar = false
         if (e.command { editObjectText() || runCatching { execute("shape.addText", "{}") }.isSuccess }) {
-            refresh(e)
+            refresh(e, revealCaret = true)
             inputGeneration++
             keyboardRequests++
         }
@@ -980,7 +1254,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { clipboard?.setPrimaryClip(clip) }
         }
         contextBar = false
-        refresh(e)
+        refresh(e, revealCaret = cut)
     }
 
     /** Paste what the phone's clipboard holds: formatted when it has HTML, else as text. */
@@ -994,7 +1268,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         item?.htmlText?.let { p.put("html", it) }
         e.command { execute("edit.paste", p.toString()) }
         contextBar = false
-        refresh(e)
+        refresh(e, revealCaret = true)
     }
 
     /** The full-screen panes and the sheet in the palette's place. */
@@ -1051,7 +1325,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
-        refresh(e)
+        refresh(e, revealCaret = true)
     }
 
     /** Remove Link: the text stays, as plain text. */
@@ -1078,15 +1352,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     /** Re-read the pages, the selection, the formatting and the engine's requests after a change. */
-    private suspend fun refresh(e: Engine) {
+    private suspend fun refresh(e: Engine, revealCaret: Boolean = false) {
         val r = e.command { Triple(documentInfo(), selectionView(), formatState()) }
         info = r.first
         selection = r.second
         format = r.third
+        if (revealCaret) {
+            lastCaretActionMs = android.os.SystemClock.uptimeMillis()
+            caretRevealTick++
+        }
         link = e.command { linkHere() }
         val extra = e.command { pageSetup() to reviewState() }
         pageSetup = extra.first
         review = extra.second
+        sectionsView = e.command { documentSections() }
         commentMarks = e.command { commentMarks() }
         if (commentsOpen) readActiveComment(e)
         val events = e.command { takeEvents() }
@@ -1140,12 +1419,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         findSettingsOpen = false
         findView = null
         insertBar = false
-        e.command { setDark(io.github.artcraftandroid.wordcraft.ui.WordColors.dark) }
-        pagesDark = io.github.artcraftandroid.wordcraft.ui.WordColors.dark
-        editing = edit
+        val wantDark = effectiveDarkPages(io.github.artcraftandroid.wordcraft.ui.WordColors.dark)
+        e.command { setDark(wantDark) }
+        pagesDark = wantDark
+        val startEdit = edit || tabletMode
+        editing = startEdit
         paletteOpen = false
         panels = emptyList()
-        viewMode = if (edit || !startInMobileView) ViewMode.Print else ViewMode.Mobile
+        ribbonTab = "Home"
+        ribbonCollapsed = false
+        showRuler = showRulerByDefault
+        showGridlines = showGridlinesByDefault
+        pageNumberDialogOpen = false
+        wordCountDialogOpen = false
+        viewMode = if (tabletMode || startEdit || !startInMobileView) ViewMode.Print else ViewMode.Mobile
         if (viewMode == ViewMode.Mobile && mobileWidth > 0f) e.command { setView("mobile", mobileWidth) } else e.command { setView("print", 0f) }
         // the Display for Review chosen last, for this document too
         prefs.getString("markupView", null)?.takeIf { it != "allMarkup" }?.let { v ->
@@ -1387,29 +1674,56 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun parseFamilies(json: String?): List<String> = runCatching {
-        val v = json ?: return emptyList()
+        val v = json ?: return OFFICE_STANDARD_FONTS
         val arr = if (v.trimStart().startsWith("[")) JSONArray(v) else JSONObject(v).optJSONArray("families") ?: JSONObject(v).optJSONArray("all") ?: JSONArray()
-        (0 until arr.length()).mapNotNull { i ->
+        val parsed = (0 until arr.length()).mapNotNull { i ->
             when (val item = arr.get(i)) {
                 is String -> item
                 is JSONObject -> item.optString("family").ifBlank { item.optString("name") }.ifBlank { null }
                 else -> null
             }
-        }.distinct().sortedBy { it.lowercase() }
-    }.getOrDefault(emptyList())
+        }
+        val seen = linkedMapOf<String, String>()
+        for (fam in OFFICE_STANDARD_FONTS + parsed) {
+            val key = fam.trim().lowercase()
+            if (key.isNotEmpty() && key !in seen) seen[key] = fam.trim()
+        }
+        seen.values.sortedBy { it.lowercase() }
+    }.getOrDefault(OFFICE_STANDARD_FONTS)
+
+    companion object {
+        /**
+         * Standard Office font families backed by bundled metric-compatible open fonts in Rust
+         * (e.g., Arial → Liberation Sans, Calibri → Carlito, Cambria → Caladea,
+         * Times New Roman → Liberation Serif, Courier New → Courier Prime / Liberation Mono).
+         */
+        val OFFICE_STANDARD_FONTS = listOf(
+            "Aptos",
+            "Arial",
+            "Calibri",
+            "Cambria",
+            "Courier New",
+            "Georgia",
+            "Times New Roman",
+            "Verdana",
+        )
+    }
 
 
     // Editing.
 
     /** Run an edit, then show its result. */
-    fun edit(block: MobileSession.() -> Unit) = withEngine { e ->
+    fun edit(revealCaret: Boolean = true, block: MobileSession.() -> Unit) = withEngine { e ->
         commitComposing(e)
         e.command(block)
-        refresh(e)
+        refresh(e, revealCaret = revealCaret)
     }
 
     /** Run the engine command [id] with [params] (JSON). */
-    fun command(id: String, params: String = "") = edit { execute(id, params) }
+    fun command(id: String, params: String = "") {
+        val reveals = !id.startsWith("view.") && id != "review.trackChanges" && id != "review.markup" && id != "file.options"
+        edit(revealCaret = reveals) { execute(id, params) }
+    }
 
     /** Run [id] and hand its result (parsed JSON) to [onResult], then show the change. */
     fun query(id: String, params: String = "", onResult: (JSONObject?) -> Unit) = withEngine { e ->
@@ -1556,7 +1870,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var pagesDark by mutableStateOf(false)
         private set
 
-    /** Draw the pages dark (or not) to suit the theme. */
+    /** Draw the pages dark (or not) to suit the theme or user toggle. */
     fun setDarkPages(dark: Boolean) = withEngine { e ->
         e.command { setDark(dark) }
         pagesDark = dark
@@ -1594,7 +1908,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         commitComposing(e)
         contextBar = false
         e.command { tap(page.toUInt(), x, y, false) }
-        refresh(e)
+        refresh(e, revealCaret = true)
         // a tap on a picture or shape selects it: its bar shows, the keyboard doesn't
         if (format?.`object` != null) {
             contextBar = true
@@ -1610,7 +1924,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 when (control.kind) {
                     "checkBox" -> {
                         e.command { execute("developer.toggleCheckBox", "") }
-                        refresh(e)
+                        refresh(e, revealCaret = true)
                         return@withEngine
                     }
                     "dropDown", "comboBox", "date" -> {
@@ -1669,7 +1983,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         commitComposing(e)
         suggestions = emptyList()
         e.command { selectAt(page.toUInt(), x, y, "word") }
-        refresh(e)
+        refresh(e, revealCaret = true)
         inputGeneration++
         editing = true
         contextBar = true
@@ -1690,7 +2004,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         composing = ""
         if (text.isNotEmpty()) withEngine { e ->
             e.command { typeText(text) }
-            refresh(e)
+            refresh(e, revealCaret = true)
         }
     }
 
@@ -1701,20 +2015,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun inputDelete(before: Int, after: Int) {
         if (before > 0 || after > 0) withEngine { e ->
             e.command { deleteAround(before.coerceAtLeast(0).toUInt(), after.coerceAtLeast(0).toUInt()) }
-            refresh(e)
+            refresh(e, revealCaret = true)
         }
     }
 
     fun inputCommand(id: String, params: String = "") = withEngine { e ->
         e.command { execute(id, params) }
-        refresh(e)
+        refresh(e, revealCaret = true)
     }
 
     /** A hardware keyboard shortcut: run what the key map binds to it (and show the result). */
     fun inputShortcut(combo: String): Boolean {
         val e = engine ?: return false
         val ran = runCatching { e.commandBlocking { runShortcut(combo) } }.getOrDefault(false)
-        if (ran) withEngine { refresh(it) }
+        if (ran) withEngine { refresh(it, revealCaret = true) }
         return ran
     }
 
@@ -1827,6 +2141,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         editing = false
         stopReadAloud()
         loadRecent()
+        if (activeFolder != null) refreshActiveFolder()
         screen = Screen.Start
     }
 

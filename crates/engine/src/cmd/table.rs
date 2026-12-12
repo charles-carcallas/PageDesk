@@ -744,12 +744,32 @@ fn borders(s: &mut Session, v: &Value) -> CmdResult {
             "bottom" => cur.bottom = Some(b),
             "left" => cur.left = Some(b),
             "right" => cur.right = Some(b),
+            "horizontal" => {
+                cur.top = Some(b);
+                cur.bottom = Some(b);
+                cur.between = Some(b);
+                cur.left = Some(none);
+                cur.right = Some(none);
+                cur.inside_v = Some(none);
+            }
+            "academic" => {
+                let rule = Border { style: BorderStyle::Single, width: w.max(1.0), color, space: 0.0 };
+                cur = Borders::all(none);
+                cur.top = Some(rule);
+                cur.bottom = Some(rule);
+            }
             _ => {}
         }
         t.props.borders = Some(cur);
-        for r in &mut t.rows {
+        let multi_row = t.rows.len() > 1;
+        for (ri, r) in t.rows.iter_mut().enumerate() {
             for c in &mut r.cells {
-                c.props.borders = None;
+                if kind == "academic" && ri == 0 && multi_row {
+                    let mid = Border { style: BorderStyle::Single, width: (w.max(0.75)).min(1.0), color, space: 0.0 };
+                    c.props.borders = Some(Borders { bottom: Some(mid), ..Default::default() });
+                } else {
+                    c.props.borders = None;
+                }
             }
         }
     })

@@ -1,179 +1,48 @@
-<p align="center">
-  <img src="assets/app-icon/wordcraft-1024.png" alt="WordCraft's app icon" width="128">
-</p>
+# PageDesk
 
-<h1 align="center">WordCraft for Android</h1>
+![PageDesk beta](https://img.shields.io/badge/PageDesk-0.0.1--beta-2563eb)
+![Android 10 or newer](https://img.shields.io/badge/Android-10%2B-15803d)
+![Kotlin and Jetpack Compose](https://img.shields.io/badge/UI-Kotlin%20%2B%20Jetpack%20Compose-6941c6)
+![Rust engine](https://img.shields.io/badge/engine-Rust-b45309)
+[![MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-475569)](#credits--license)
 
-<p align="center">
-  <b>WordCraft-android is an open-source reimplementation of the Microsoft Word Android app, created using the same Rust engine, <a href="https://github.com/storytold/wordcraft">WordCraft</a>, as the desktop app, and built with a Kotlin/Jetpack Compose UI framework.</b><br>
-  Many credits to the original maintainers, <a href="https://github.com/storytold">storytold</a>.
-</p>
+PageDesk is the offline-first word processor in Desk Suite. Designed for Android tablets, it pairs a Kotlin and Jetpack Compose interface with a Rust engine that lays out and renders documents on your device.
 
-<p align="center">
-  <a href="https://github.com/artcraft-android/wordcraft-android/releases"><img src="https://raw.githubusercontent.com/Kunzisoft/Github-badge/main/get-it-on-github.png" alt="Get it on GitHub" height="60"></a>
-  <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/artcraft-android/wordcraft-android"><img src="https://raw.githubusercontent.com/ImranR98/Obtainium/main/assets/graphics/badge_obtainium.png" alt="Get it on Obtainium" height="60"></a>
-</p>
+## Working with documents
 
-<p align="center">
-  <img alt="Rust engine" src="https://img.shields.io/badge/engine-Rust-lightblue?style=flat&logo=rust&logoColor=white">
-  <img alt="Kotlin and Jetpack Compose" src="https://img.shields.io/badge/UI-Kotlin%20%C2%B7%20Jetpack%20Compose-blue?style=flat">
-  <img alt="Minimum: Android 10 (API 29)" src="https://img.shields.io/badge/min-Android%2010%20%28API%2029%29-blue?style=flat">
-  <img alt="Target: Android 16 (API 36)" src="https://img.shields.io/badge/target-Android%2016%20%28API%2036%29-blue?style=flat">
-  <img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat">
-  <img alt="Status: beta" src="https://img.shields.io/badge/status-beta-lightblue?style=flat">
-</p>
+- **Open and edit offline.** Work with `.docx`, `.odt`, `.rtf` and `.txt` files without an account. For plain text, Save As defaults to a `.docx` copy.
+- **Keep files close.** Star recent documents to add them to Favorites. Pin local folders through Android's Storage Access Framework (SAF) and browse their subfolders from Home. The layout adapts to portrait and landscape screens.
+- **Format on a tablet.** Use the ribbon, live ruler and optional gridlines to position text, tables and shapes. The status bar shows the current page, section count and word count.
+- **Navigate long documents.** Drag the right-edge scrollbar and watch the live page badge. Switch between light and dark pages independently of the app theme.
+- **Number pages by section.** Add or remove section breaks, choose a number format and restart numbering for the main text after the front matter.
+- **Review and annotate.** Reply to comments, accept or reject tracked changes, draw with ink or highlight passages. Read Aloud uses your device's speech engine.
 
-<p align="center">
-  <a href="#reading-and-writing">Reading &amp; writing</a> ·
-  <a href="#insert-and-tables">Insert &amp; tables</a> ·
-  <a href="#review">Review</a> ·
-  <a href="#draw-and-read-aloud">Draw &amp; Read Aloud</a> ·
-  <a href="#tell-me-and-home">Tell Me &amp; Home</a> ·
-  <a href="#planned-features">Planned features</a> ·
-  <a href="#building-instructions">Building</a> ·
-  <a href="#license">License</a>
-</p>
+### Microsoft Word layout compatibility
 
-<br>
+PageDesk aims to preserve DOCX line breaks, table layout and pagination. It bundles metric-compatible open fonts, including Carlito for Calibri, Caladea for Cambria, Liberation Sans for Arial and Liberation Serif for Times New Roman. Page breaks can still differ from Microsoft Word, especially when a document uses other fonts.
 
-<p align="center">
-  <img src="docs/images/editor.png" alt="The editor in Print View: the first page of The Open Studio Handbook on a dark page, with its header, headings, a bulleted list, a table of shared equipment and a numbered list, and the floating toolbar with Insert, Dictate, Bold, Italic, Underline, Highlight, Font Color, Bullets and Numbering" width="250">
-  <br>
-  <sub>Editing in Print View: dark pages, the document's own layout, and the floating toolbar.</sub>
-</p>
+## Build an Android APK
 
-<br>
+The beta uses application ID `com.desksuite.pagedesk`, requires Android 10 (API 29) or newer and targets API 36.
 
-## Reading and writing
+Install JDK 17 or newer, Android SDK Platform 37, NDK `29.0.14206865` and [rustup](https://rustup.rs/). Set `ANDROID_HOME` to your SDK directory. The [Rust toolchain file](rust-toolchain.toml) pins the compiler and Android targets.
 
-<table align="center">
-<tr>
-<td align="center"><img src="docs/images/mobile-view.png" alt="Mobile View: The Open Studio Handbook reflowed to the phone's width in large type, the caret at the title, and the floating toolbar" width="250"></td>
-<td align="center"><img src="docs/images/home-tab.png" alt="The Home tab under the page: the font and size, Bold, Italic, Underline and Strikethrough, Highlight, Font Color, Clear Formatting, More Formatting, Bullets and Numbering" width="250"></td>
-</tr>
-<tr>
-<td align="center"><sub>Mobile View: the text reflowed to fit the phone</sub></td>
-<td align="center"><sub>The Home tab: fonts, sizes, colours, lists and styles</sub></td>
-</tr>
-</table>
+From the repository root, build for 64-bit ARM devices with:
 
-<br>
+```sh
+cargo install cargo-ndk --version 4.1.2 --locked
+cd apps/wordcraft-android/android
+./gradlew assembleRelease -Pwordcraft.abis=arm64-v8a
+```
 
-## Insert and tables
+On Windows PowerShell, use `.\gradlew.bat assembleRelease "-Pwordcraft.abis=arm64-v8a"` for the last command.
 
-<table align="center">
-<tr>
-<td align="center"><img src="docs/images/insert-tab.png" alt="The Insert tab: Blank Page, Scan Document, Table, Pictures, Shapes, Text Box, Link and Comment" width="250"></td>
-<td align="center"><img src="docs/images/table.png" alt="The caret in the equipment table and the Table tab: Delete, Insert Rows and Columns, Merge Cells, Split Cells, Style Options, Table Styles and Shading" width="250"></td>
-</tr>
-<tr>
-<td align="center"><sub>Insert: pictures, camera scans, tables, shapes, links and more</sub></td>
-<td align="center"><sub>Tables: rows and columns, merging, styles and shading</sub></td>
-</tr>
-</table>
+The first build needs internet access to download dependencies and fonts. Gradle builds the Rust engine, generates Kotlin bindings and writes the APK to `app/build/outputs/apk/release/app-release.apk` under the Android project directory. Without a configured release key, the default local build uses the debug key for testing.
 
-<br>
+## Credits & License
 
-## Review
+PageDesk is a fork of [WordCraft for Android](https://github.com/artcraft-android/wordcraft-android) by the ArtCraft Team. Its Rust engine comes from [WordCraft](https://github.com/storytold/wordcraft) by storytold and the WordCraft contributors.
 
-<table align="center">
-<tr>
-<td align="center"><img src="docs/images/comments.png" alt="Comments: Quiet hours highlighted in the text, and the Comments pane with a comment from Mara Okafor, a reply from Theo Park, and Reply, Resolve and Delete" width="250"></td>
-<td align="center"><img src="docs/images/review.png" alt="A tracked change in the table, Two days' notice inserted and 48 h notice struck through, and the Review tab with Resolve, Track Changes turned on, All Markup, Accept and Reject" width="250"></td>
-</tr>
-<tr>
-<td align="center"><sub>Comments with replies</sub></td>
-<td align="center"><sub>Track changes, accept and reject</sub></td>
-</tr>
-</table>
+PageDesk and its upstream code are dual-licensed under **MIT OR Apache-2.0**. You may choose the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE). See [NOTICE](NOTICE) and [ATTRIBUTION.md](ATTRIBUTION.md) for upstream credits and the separate licenses covering third-party materials.
 
-<br>
-
-## Draw and Read Aloud
-
-<table align="center">
-<tr>
-<td align="center"><img src="docs/images/draw.png" alt="A red pen circle drawn round the tracked change, and the Draw tab: Draw with Touch, Stroke Eraser, Pen and Highlighter, four pen colours, Color and Thickness" width="250"></td>
-<td align="center"><img src="docs/images/read-aloud.png" alt="Read Aloud on the first page: the sentence being read highlighted, the word being spoken marked, and the bar with previous, pause, next, settings and close" width="250"></td>
-</tr>
-<tr>
-<td align="center"><sub>Draw with touch: pens and highlighters</sub></td>
-<td align="center"><sub>Read Aloud with the phone's own voices</sub></td>
-</tr>
-</table>
-
-<br>
-
-## Tell Me and Home
-
-<table align="center">
-<tr>
-<td align="center"><img src="docs/images/tellme.png" alt="Tell Me: a search field, Recently Used (Headings, Equation) and Suggested (Styles, Table, Pictures, Track Changes, Word Count)" width="250"></td>
-<td align="center"><img src="docs/images/home.png" alt="Home: Recent with two documents, and the New sheet: Blank document, Sample, Letter, Resume and Report" width="250"></td>
-</tr>
-<tr>
-<td align="center"><sub>Tell Me: every command, searched by name</sub></td>
-<td align="center"><sub>Home: recent documents, and new ones from templates</sub></td>
-</tr>
-</table>
-
-<br>
-
-## Planned features
-
-WordCraft for Android is in beta.
-
-| Area | Status |
-|---|---|
-| Open .docx, .docm, .dotx, .doc, .rtf, .odt and .txt; AutoSave; recent documents; Add to Home screen | ✅ |
-| Mobile View and Print View, dark pages, zoom, the Headings pane, Find and Replace | ✅ |
-| Home: fonts, sizes, bold, italic, underline and the rest, highlight and font colour, styles, bullets and numbering, spacing and indents | ✅ |
-| Insert: pictures and camera scans, tables, shapes, text boxes, links, comments, header and footer, page numbers, equations, footnotes and endnotes | ✅ |
-| Pictures, icons, shapes, charts and SmartArt: styles, effects, fill and outline, crop, wrap text, arrange, size, alt text | ✅ |
-| Draw with touch: pens and highlighters | ✅ |
-| Layout: margins, orientation, paper size, columns, breaks | ✅ |
-| Review: spelling, comments with replies, track changes, accept and reject, word count | ✅ |
-| Read Aloud with the phone's voices, dictation | ✅ |
-| Tell Me: search every command by name | ✅ |
-| Templates: Sample, Letter, Resume, Report; Save As, share and print | ✅ |
-| Copilot and other generative AI, cloud storage, accounts, co-authoring | 🚫 WordCraft is a local app |
-
-<sub>✅ works today · 🚧 in progress · ⬜ not started · 🚫 not planned</sub>
-
-<br>
-
-## Building Instructions
-*One Gradle command builds the whole app: it compiles the Rust engine with [cargo-ndk](https://github.com/bbqsrc/cargo-ndk), generates the Kotlin bindings and fetches the open document fonts (Carlito, Caladea, Liberation) from pinned sources.*
-
-* Clone this repository
-* Make sure you have at least 4 GB of free disk space
-* enter `apps/wordcraft-android/android` and run `./gradlew assembleRelease`, or open that folder in Android Studio and press Run.
-
-Build time dependencies:
-
-<details>
-  <summary>required tools</summary>
-
-  ```
-      rustup (it installs the Rust release and Android targets rust-toolchain.toml names)
-      cargo install cargo-ndk --version 4.1.2 --locked
-      Android SDK (API 37) and NDK 29.0.14206865
-      JDK 17 or newer
-  ```
-</details>
-
-*Builds are only tested on Windows 11.*
-
-<br>
-
-## License
-
-[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE), at your option. WordCraft for Android is not affiliated with Microsoft;
-Word is a trademark of Microsoft Corporation.
-
-<br>
-
-## Misc info for myself
-
-Try to use [semantic commit](https://kapeli.com/cheat_sheets/Semantic_Commits.docset/Contents/Resources/Documents/index)
-messages. Use `feat:` / `fix:` / `chore:` / `docs:` / etc.
+PageDesk is not affiliated with or endorsed by Microsoft. Microsoft Word is a trademark of Microsoft Corporation.

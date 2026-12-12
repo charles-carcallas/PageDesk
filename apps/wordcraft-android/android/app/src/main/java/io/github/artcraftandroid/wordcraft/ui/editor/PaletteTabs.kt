@@ -261,6 +261,7 @@ private fun PageNumberPanel(vm: AppViewModel) {
         Caption("Number Format:")
         PaletteRow(PAGE_NUMBER_FORMATS.firstOrNull { it.second == format }?.first ?: PAGE_NUMBER_FORMATS.first().first, null, onClick = { vm.pushPanel("numberFormat") }, chevron = true)
         CheckboxRow("Include Page Count", withCount) { withCount = it }
+        PaletteRow("Format Page Numbers & Sections…", null, onClick = { vm.openPageNumberDialog() }, chevron = true)
         PaletteRow("Remove Page Numbers", null, onClick = { vm.command("insert.removePageNumbers") })
     }
 }

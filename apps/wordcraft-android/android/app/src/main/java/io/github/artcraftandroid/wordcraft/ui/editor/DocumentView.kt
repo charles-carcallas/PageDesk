@@ -17,7 +17,6 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -26,6 +25,7 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -114,16 +114,28 @@ class DocumentViewport(
         private set
     var viewH by mutableFloatStateOf(0f)
         private set
-    private var pages: List<PageSize> = emptyList()
+    private val pagesState = mutableStateOf<List<PageSize>>(emptyList())
+    private val pages: List<PageSize> get() = pagesState.value
     private var tops = FloatArray(0)
-    private var contentW = 0f
-    private var contentH = 0f
+    private var contentW by mutableFloatStateOf(0f)
+    private var contentH by mutableFloatStateOf(0f)
+    var pageCount by mutableIntStateOf(0)
+        private set
+
+    internal var onCancelFling: (() -> Unit)? = null
+
+    /** Stop any active momentum fling (e.g. when grabbing the scrollbar). */
+    fun cancelFling() {
+        onCancelFling?.invoke()
+    }
 
     val fitScale: Float get() = if (contentW > 0f && viewW > 0f) viewW / contentW else 1f
 
     fun setPages(list: List<PageSize>) {
+        if (list == pages && scale > 0f) return
         val wasFit = scale <= 0f || abs(scale - fitScale) < 0.001f
-        pages = list
+        pagesState.value = list
+        pageCount = list.size
         val maxW = list.maxOfOrNull { it.width + it.markup } ?: 612f
         contentW = maxW + 2 * pad
         tops = FloatArray(list.size)
@@ -132,12 +144,13 @@ class DocumentViewport(
             tops[i] = y
             y += p.height + gap
         }
-        contentH = y - gap + pad
+        contentH = if (list.isEmpty()) 0f else y - gap + pad
         if (scale <= 0f) start() else if (wasFit && viewW > 0f) scale = fitScale
         clamp()
     }
 
     fun setView(w: Float, h: Float) {
+        if (w == viewW && h == viewH && scale > 0f) return
         val wasFit = scale <= 0f || abs(scale - fitScale) < 0.001f
         viewW = w
         viewH = h
@@ -246,17 +259,68 @@ class DocumentViewport(
         clamp()
     }
 
-    /** How far down the document the view is, 0 to 1 (the scrubber's place). */
+    /** The 0-based page occupying the largest vertical slice of the viewport. */
+    fun primaryVisiblePage(): Int {
+        if (scale <= 0f || pages.isEmpty()) return 0
+        val top = scrollY
+        val bottom = scrollY + viewH / scale
+        var best = 0
+        var bestOverlap = -1f
+        for (i in pages.indices) {
+            val pTop = pageTop(i)
+            val pBottom = pTop + pages[i].height
+            val overlap = min(bottom, pBottom) - max(top, pTop)
+            if (overlap > bestOverlap) {
+                bestOverlap = overlap
+                best = i
+            }
+        }
+        return best
+    }
+
+    /** Whether a caret box on page [i] is currently intersecting the visible vertical viewport. */
+    fun isCaretVisible(i: Int, y: Float, height: Float, viewHeightPx: Float = viewH): Boolean {
+        if (scale <= 0f || i !in pages.indices || viewHeightPx <= 0f) return false
+        val docY = pageTop(i) + y
+        val visibleH = viewHeightPx / scale
+        return docY + height.coerceAtLeast(1f) > scrollY && docY < scrollY + visibleH
+    }
+
+    /** Whether the document extends beyond the viewport vertically / horizontally. */
+    val canScrollVertically: Boolean get() = scale > 0f && contentH - viewH / scale > 1f
+    val canScrollHorizontally: Boolean get() = scale > 0f && contentW * scale - viewW > 1f
+
+    /** Fraction of document height / width currently visible (sizes the scrollbar thumbs). */
+    val verticalThumbFraction: Float get() =
+        if (scale <= 0f || contentH <= 0f) 1f else (viewH / scale / contentH).coerceIn(0.05f, 1f)
+    val horizontalThumbFraction: Float get() =
+        if (scale <= 0f || contentW <= 0f) 1f else (viewW / (contentW * scale)).coerceIn(0.08f, 1f)
+
+    /** How far down the document the view is, 0 to 1 (the scrollbar's place). */
     val scrollFraction: Float get() {
         if (scale <= 0f) return 0f
         val range = contentH - viewH / scale
         return if (range > 0f) (scrollY / range).coerceIn(0f, 1f) else 0f
     }
 
-    /** Scroll to [f] (0 to 1) of the way down: dragging the scrubber. */
+    /** Scroll to [f] (0 to 1) of the way down: dragging the vertical scrollbar. */
     fun scrollToFraction(f: Float) {
         if (scale <= 0f || !f.isFinite()) return
         scrollY = f.coerceIn(0f, 1f) * max(0f, contentH - viewH / scale)
+        clamp()
+    }
+
+    /** How far across the document the view is, 0 to 1 (the horizontal scrollbar's place). */
+    val scrollFractionX: Float get() {
+        if (scale <= 0f) return 0f
+        val range = contentW - viewW / scale
+        return if (range > 0f) (scrollX / range).coerceIn(0f, 1f) else 0f
+    }
+
+    /** Scroll to [f] (0 to 1) of the way across: dragging the horizontal scrollbar. */
+    fun scrollToFractionX(f: Float) {
+        if (scale <= 0f || !f.isFinite()) return
+        scrollX = f.coerceIn(0f, 1f) * max(0f, contentW - viewW / scale)
         clamp()
     }
 
@@ -311,19 +375,57 @@ class DocumentViewport(
         clamp()
     }
 
-    fun reveal(i: Int, x: Float, y: Float, height: Float, margin: Float, bottomMargin: Float = margin) {
-        if (scale <= 0f || i !in pages.indices) return
+    /**
+     * Scroll so that a caret/rect on page [i] at ([x], [y]), [height] tall, is comfortably in view.
+     * Guarantees the caret's top (`docY`) is NEVER overscrolled past the top edge even when the
+     * viewport is cramped (e.g. keyboard open or high zoom). When [preferTopOfPage] is true
+     * (forward page transition onto a new page), frames the first line cleanly in the upper
+     * viewport so the page start and first line are always clearly visible.
+     */
+    fun reveal(
+        i: Int,
+        x: Float,
+        y: Float,
+        height: Float,
+        margin: Float,
+        bottomMargin: Float = margin,
+        preferTopOfPage: Boolean = false,
+    ) {
+        if (scale <= 0f || i !in pages.indices || viewH <= 0f) return
+        val p = pages[i]
         val docY = pageTop(i) + y
         val docX = pageLeft(i) + x
-        val m = margin / scale
         val visibleH = viewH / scale
-        if (docY - m < scrollY) scrollY = docY - m
-        val mb = bottomMargin / scale
-        if (docY + height + mb > scrollY + visibleH) scrollY = docY + height + mb - visibleH
+        val lineH = height.coerceAtLeast(1f)
+        if (visibleH <= lineH) {
+            // Very tight viewport: pin line top at viewport top, never overscroll past it.
+            scrollY = docY
+        } else {
+            val slack = visibleH - lineH
+            val topM = min(margin / scale, slack * 0.4f)
+            val botM = min(bottomMargin / scale, slack - topM)
+            if (preferTopOfPage && y < p.height * 0.45f) {
+                val upperZoneBottom = scrollY + max(topM + lineH, visibleH * 0.65f)
+                if (docY - topM < scrollY || docY + lineH > upperZoneBottom) {
+                    val desiredTopRoom = min(visibleH * 0.28f, max(topM, y + min(gap, 12f)))
+                    val lo = docY + lineH + botM - visibleH
+                    val hi = docY - topM
+                    scrollY = (docY - desiredTopRoom).coerceIn(min(lo, hi), hi)
+                }
+            } else {
+                when {
+                    docY - topM < scrollY -> scrollY = docY - topM
+                    docY + lineH + botM > scrollY + visibleH -> scrollY = docY + lineH + botM - visibleH
+                }
+            }
+        }
         val visibleW = viewW / scale
-        if (contentW * scale > viewW) {
-            if (docX - m < scrollX) scrollX = docX - m
-            if (docX + m > scrollX + visibleW) scrollX = docX + m - visibleW
+        if (contentW * scale > viewW && visibleW > 0f) {
+            val mx = min(margin / scale, visibleW * 0.25f)
+            when {
+                docX - mx < scrollX -> scrollX = docX - mx
+                docX + mx > scrollX + visibleW -> scrollX = docX + mx - visibleW
+            }
         }
         clamp()
     }
@@ -386,6 +488,9 @@ fun DocumentView(
     keepRatio: Boolean = false,
     cropping: Boolean = false,
     onObjectEdit: (ObjectEdit) -> Unit = {},
+    showGridlines: Boolean = false,
+    pageSetup: io.github.artcraftandroid.wordcraft.core.PageSetup? = null,
+    editingHeaderFooter: Boolean = false,
 ) {
     val selectionNow by androidx.compose.runtime.rememberUpdatedState(selection)
     val objectHandlesNow by androidx.compose.runtime.rememberUpdatedState(objectHandles)
@@ -472,10 +577,14 @@ fun DocumentView(
         label = "caretAlpha",
     )
     val measurer = rememberTextMeasurer()
-    // the pages are what the engine draws: dark, or light (also in a dark theme, Switch to Light Background)
+    // the pages are what the engine draws: dark, or light
     val pageColor = if (dark) io.github.artcraftandroid.wordcraft.ui.WordColors.DarkPage else Color.White
-    val canvasColor = if (mobile) pageColor else io.github.artcraftandroid.wordcraft.ui.WordColors.Canvas
-    val borderColor = io.github.artcraftandroid.wordcraft.ui.WordColors.PageBorder
+    val canvasColor = when {
+        mobile -> pageColor
+        dark -> Color(0xFF20242C)
+        else -> io.github.artcraftandroid.wordcraft.ui.WordColors.Canvas
+    }
+    val borderColor = if (dark) Color(0xFF3A3F4B) else io.github.artcraftandroid.wordcraft.ui.WordColors.PageBorder
 
     Box(
         modifier
@@ -534,11 +643,62 @@ fun DocumentView(
                 )
             }
             .pointerInput(viewport, onTap, onDoubleTap) {
-                detectTapGestures(
-                    onTap = { at -> if (inkNow == null) viewport.hit(at)?.let { (page, x, y) -> onTap(page, x, y) } },
-                    onDoubleTap = { at -> if (inkNow == null) viewport.hit(at)?.let { (page, x, y) -> onDoubleTap(page, x, y) } },
-                    onLongPress = { at -> if (inkNow == null) viewport.hit(at)?.let { (page, x, y) -> onDoubleTap(page, x, y) } },
-                )
+                var lastTapTime = 0L
+                var lastTapPos = Offset.Unspecified
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = true)
+                    if (inkNow != null) return@awaitEachGesture
+                    val slop = viewConfiguration.touchSlop
+                    val longTimeout = viewConfiguration.longPressTimeoutMillis
+                    var movedTooFar = false
+                    var longPressed = false
+                    var upPos = down.position
+                    val startTime = down.uptimeMillis
+                    while (true) {
+                        val remaining = (longTimeout - (android.os.SystemClock.uptimeMillis() - startTime)).coerceAtLeast(1L)
+                        val event = withTimeoutOrNull(remaining) { awaitPointerEvent() }
+                        if (event == null) {
+                            // Held still long enough -> long press selects word
+                            longPressed = true
+                            viewport.hit(down.position)?.let { (page, x, y) -> onDoubleTap(page, x, y) }
+                            // Drain until release so finger lift isn't also treated as a tap
+                            do {
+                                val next = awaitPointerEvent()
+                                next.changes.forEach { it.consume() }
+                            } while (next.changes.any { it.pressed })
+                            break
+                        }
+                        if (event.changes.count { it.pressed } >= 2 || event.changes.any { it.isConsumed }) {
+                            movedTooFar = true
+                            break
+                        }
+                        val c = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if ((c.position - down.position).getDistance() > slop) {
+                            movedTooFar = true
+                            break
+                        }
+                        if (!c.pressed) {
+                            upPos = c.position
+                            break
+                        }
+                    }
+                    if (movedTooFar || longPressed) return@awaitEachGesture
+                    val now = android.os.SystemClock.uptimeMillis()
+                    val isDouble = lastTapTime > 0L &&
+                        now - lastTapTime <= viewConfiguration.doubleTapTimeoutMillis &&
+                        lastTapPos != Offset.Unspecified &&
+                        (upPos - lastTapPos).getDistance() <= slop * 3f
+                    if (isDouble) {
+                        lastTapTime = 0L
+                        lastTapPos = Offset.Unspecified
+                        viewport.hit(upPos)?.let { (page, x, y) -> onDoubleTap(page, x, y) }
+                    } else {
+                        lastTapTime = now
+                        lastTapPos = upPos
+                        // Immediate 0ms caret placement (never waits 300ms for a possible second tap)
+                        viewport.hit(upPos)?.let { (page, x, y) -> onTap(page, x, y) }
+                    }
+                }
             },
     ) {
         Canvas(Modifier.fillMaxSize()) {
@@ -564,7 +724,52 @@ fun DocumentView(
                         filterQuality = FilterQuality.Medium,
                     )
                 }
-                if (!mobile) drawRect(borderColor, topLeft = r.topLeft, size = r.size, style = Stroke(1f))
+                if (!mobile) {
+                    drawRect(borderColor, topLeft = r.topLeft, size = r.size, style = Stroke(1f))
+                    val p = info.pages.getOrNull(i)
+                    if (p != null) {
+                        val mLeft = pageSetup?.marginLeft ?: 72f
+                        val mRight = pageSetup?.marginRight ?: 72f
+                        val mTop = pageSetup?.marginTop ?: 72f
+                        val mBottom = pageSetup?.marginBottom ?: 72f
+                        if (showGridlines) {
+                            val minor = if (dark) Color(0x285B97FF) else Color(0x1E1B5EC9)
+                            val major = if (dark) Color(0x405B97FF) else Color(0x321B5EC9)
+                            val xEnd = (p.width - mRight).coerceAtLeast(mLeft)
+                            val yEnd = (p.height - mBottom).coerceAtLeast(mTop)
+                            val step = 18f // 0.25 in
+                            var k = 0
+                            var x = mLeft
+                            while (x <= xEnd + 0.5f) {
+                                val a = viewport.onPage(i, x, mTop)
+                                val b = viewport.onPage(i, x, yEnd)
+                                drawLine(if (k % 4 == 0) major else minor, a, b, strokeWidth = if (k % 4 == 0) 1f else 0.7f)
+                                x += step
+                                k++
+                            }
+                            k = 0
+                            var y = mTop
+                            while (y <= yEnd + 0.5f) {
+                                val a = viewport.onPage(i, mLeft, y)
+                                val b = viewport.onPage(i, xEnd, y)
+                                drawLine(if (k % 4 == 0) major else minor, a, b, strokeWidth = if (k % 4 == 0) 1f else 0.7f)
+                                y += step
+                                k++
+                            }
+                        }
+                        if (editingHeaderFooter) {
+                            val dash = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(12f, 8f), 0f)
+                            val guideColor = Color(0xFF1B5EC9)
+                            val hL = viewport.onPage(i, 0f, mTop)
+                            val hR = viewport.onPage(i, p.width, mTop)
+                            drawLine(guideColor, hL, hR, strokeWidth = 1.5f, pathEffect = dash)
+                            val fY = (p.height - mBottom).coerceAtLeast(mTop)
+                            val fL = viewport.onPage(i, 0f, fY)
+                            val fR = viewport.onPage(i, p.width, fY)
+                            drawLine(guideColor, fL, fR, strokeWidth = 1.5f, pathEffect = dash)
+                        }
+                    }
+                }
             }
             // Find's matches, under the text: multiplied on a white page, screened on a dark one
             val blend = if (dark) androidx.compose.ui.graphics.BlendMode.Screen else androidx.compose.ui.graphics.BlendMode.Multiply
@@ -800,9 +1005,20 @@ private suspend fun androidx.compose.ui.input.pointer.PointerInputScope.panAndZo
 ) = coroutineScope {
     val decay = splineBasedDecay<Offset>(this@panAndZoom)
     var fling: kotlinx.coroutines.Job? = null
+    var flingToken = 0
+    var pointerActive = false
+    viewport.onCancelFling = {
+        flingToken++
+        fling?.cancel()
+        fling = null
+        if (!pointerActive) viewport.gesturing = false
+    }
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false)
+        pointerActive = true
+        flingToken++
         fling?.cancel()
+        fling = null
         // a drag that starts on the selected object's handles resizes, turns or crops it; one
         // inside it moves it (a tap there stays a tap)
         val grip = if (ink() == null) gripAt(down.position) else null
@@ -824,6 +1040,7 @@ private suspend fun androidx.compose.ui.input.pointer.PointerInputScope.panAndZo
                 if (started) event.changes.forEach { it.consume() }
             } while (event.changes.any { it.pressed })
             if (started) onGrip(grip, down.position, last, true)
+            pointerActive = false
             return@awaitEachGesture
         }
         // a drag that starts on a selection handle moves that end of the selection
@@ -843,6 +1060,7 @@ private suspend fun androidx.compose.ui.input.pointer.PointerInputScope.panAndZo
                 event.changes.forEach { it.consume() }
             } while (event.changes.any { it.pressed })
             onMagnify(null)
+            pointerActive = false
             return@awaitEachGesture
         }
         val tool = ink()
@@ -901,13 +1119,15 @@ private suspend fun androidx.compose.ui.input.pointer.PointerInputScope.panAndZo
             }
             if (strokePage >= 0) event.changes.forEach { it.consume() }
         } while (event.changes.any { it.pressed })
-        viewport.gesturing = false
+        pointerActive = false
         viewport.zooming = false
         if (strokePage >= 0 && tool != null && !zoomed) {
+            viewport.gesturing = false
             if (tool.tool != "eraser") onStroke(strokePage, stroke.toList())
             live.clear()
             return@awaitEachGesture
         }
+        var startedFling = false
         if (dragging && !zoomed) {
             val v = tracker.calculateVelocity()
             // capped; as far as the platform's fling would go, over a time that grows with the speed
@@ -915,8 +1135,11 @@ private suspend fun androidx.compose.ui.input.pointer.PointerInputScope.panAndZo
             val speed = raw.getDistance()
             val start = if (speed > io.github.artcraftandroid.wordcraft.ui.Motion.FLING_MAX_VELOCITY) raw * (io.github.artcraftandroid.wordcraft.ui.Motion.FLING_MAX_VELOCITY / speed) else raw
             if (start.getDistance() > 50f) {
+                startedFling = true
+                // Keep gesturing = true seamlessly with no 1-frame gap before the fling coroutine starts
+                viewport.gesturing = true
+                val myToken = ++flingToken
                 fling = launch {
-                    viewport.gesturing = true
                     try {
                         val target = decay.calculateTargetValue(Offset.VectorConverter, Offset.Zero, start)
                         val ms = maxOf(
@@ -931,11 +1154,12 @@ private suspend fun androidx.compose.ui.input.pointer.PointerInputScope.panAndZo
                             viewport.panBy(step.x, step.y)
                         }
                     } finally {
-                        viewport.gesturing = false
+                        if (myToken == flingToken && !pointerActive) viewport.gesturing = false
                     }
                 }
             }
         }
+        if (!startedFling) viewport.gesturing = false
     }
 }
 

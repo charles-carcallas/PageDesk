@@ -1,3 +1,20 @@
+PageDesk (Desk Suite)
+Copyright (c) 2026 PageDesk Contributors
+
+PageDesk is a tablet-focused Android word processor modified from WordCraft for Android
+(https://github.com/artcraft-android/wordcraft-android) by the ArtCraft Team, built on the
+WordCraft Rust engine (https://github.com/storytold/wordcraft) by storytold and the WordCraft
+contributors. PageDesk updates the Android branding, Home screen (responsive tablet/portrait
+navigation, Favorites, integrated Settings), and tablet editor experience. PageDesk's changes
+are licensed under the same terms: MIT OR Apache-2.0, at your option.
+
+PageDesk is not affiliated with or endorsed by Microsoft. Word is a trademark of Microsoft
+Corporation.
+
+The original notice of WordCraft for Android follows.
+
+----------------------------------------------------------------------------------------------------
+
 WordCraft for Android
 Copyright (c) 2026 ArtCraft Team and the WordCraft contributors.
 

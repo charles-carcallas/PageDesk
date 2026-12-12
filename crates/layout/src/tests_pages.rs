@@ -504,3 +504,203 @@ fn widow_control_moves_a_three_line_paragraph_whole() {
     }
     assert!(split4, "the sweep never took the paragraph across a page break");
 }
+
+#[test]
+fn double_spaced_bottom_line_ignores_trailing_leading_at_page_margin() {
+    // Regression test for Word pagination fidelity: on a double-spaced page (e.g. Arial 12pt,
+    // line height ~27.6pt, single text height ~13.4pt), a line whose text ends inside the bottom
+    // margin stays on the page even though its trailing inter-line leading extends past the margin.
+    use wordcraft_doc::props::{CharProps, LineSpacing, ParaProps};
+    let mut d = Document::new();
+    // 792pt Letter with 72pt top/bottom margins -> 648pt body height.
+    // 24 double-spaced 12pt lines = 23 * ~27.6 + ~13.4 = ~648pt; check with a 23-line body
+    // (~22 * 27.6 + 13.4 = 620.6pt ink, but 23 * 27.6 = 634.8pt) shifted so the 23rd line's
+    // ink ends at ~717pt (<= 720pt) while its full 2.0x line box ends at ~731pt (> 720pt).
+    let mut p = wordcraft_doc::Paragraph::with_text(
+        &"The quick brown fox jumps over the lazy dog near the campus walkway. ".repeat(34),
+        CharProps { font: Some("Arial".into()), size: Some(12.0), ..Default::default() },
+    );
+    p.props = ParaProps {
+        line_spacing: Some(LineSpacing::Multiple(2.0)),
+        space_before: Some(16.0),
+        widow_control: Some(true),
+        ..Default::default()
+    };
+    d.body = vec![wordcraft_doc::para_block(p)];
+    let l = lay(&d);
+    assert_eq!(l.pages.len(), 2, "expected 2-page double-spaced paragraph, got {}", l.pages.len());
+    let p1_lines: usize = l.pages[0]
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Lines { story: StoryRef::Body, l0, l1, .. } => Some(l1 - l0),
+            _ => None,
+        })
+        .sum();
+    // Without fit_height, the trailing 13.8pt gap pushes line 23 (and widow-coupled line 22)
+    // onto page 2, leaving only 21 lines on page 1. With Word-faithful fit_height, at least 23
+    // lines fit on page 1.
+    assert!(p1_lines >= 23, "expected >= 23 double-spaced lines on page 1 (got {p1_lines}, pages={})", l.pages.len());
+}
+
+#[test]
+fn trailing_tab_past_right_margin_wraps_to_next_line() {
+    // Measured in Word: a trailing left tab whose next stop sits past the right margin wraps onto
+    // a new line (advancing to the first tab stop on that line) rather than collapsing on line 1.
+    let mut d = Document::from_text(&format!("{}\t\t\nAfter", "A".repeat(65)));
+    d.last_section.page_w = 612.0;
+    (d.last_section.margin_left, d.last_section.margin_right, d.last_section.gutter) = (90.0, 90.0, 0.0);
+    let l = lay(&d);
+    let p0_lines: usize = l.pages[0]
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Lines { story: StoryRef::Body, path, l0, l1, .. } if *path == Path::top(0) => Some(l1 - l0),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(p0_lines, 2, "overflowing trailing tab should wrap to line 2");
+}
+
+#[test]
+fn float_only_after_page_break_takes_no_line_on_next_page() {
+    // A paragraph holding a page break followed solely by floating object anchors places those
+    // floats on the paragraph's first page and does not leave a blank line at the top of page 2.
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    let mut d = Document::from_text(&format!("Before\n{}\nAfter", wordcraft_doc::para::PAGE_BREAK));
+    let fl = Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x: 100.0, y: 200.0, ..Default::default() };
+    d.insert_object(&Pos::body(1, 1), super::tests::rect_shape(120.0, 60.0, fl), &Default::default()).unwrap();
+    let l = lay(&d);
+    assert_eq!(l.pages.len(), 2, "expected 2 pages, got {}", l.pages.len());
+    let after_y = l.pages[1]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Lines { story: StoryRef::Body, path, y, .. } if *path == Path::top(2) => Some(*y),
+            _ => None,
+        })
+        .expect("After paragraph on page 2");
+    assert!((after_y - l.pages[1].body.y).abs() < 0.05, "After started at {after_y}, expected page top {}", l.pages[1].body.y);
+}
+
+#[test]
+fn standalone_trailing_page_break_at_eof_leaves_no_blank_page() {
+    // Measured in Word (compatMode 15): a standalone `<w:p><w:r><w:br w:type="page"/></w:r></w:p>`
+    // at the very end of the document with no following paragraph does not emit a blank final page.
+    let mut d = Document::from_text(&format!("Page 1\n{}", wordcraft_doc::para::PAGE_BREAK));
+    assert_eq!(lay(&d).pages.len(), 1);
+    // Adding a paragraph after the break does produce page 2.
+    d.body.push(wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("", Default::default())));
+    assert_eq!(lay(&d).pages.len(), 2);
+}
+
+#[test]
+fn collapsed_bottom_border_reserves_band_on_next_table_row() {
+    // When row 0 declares a visible bottom border while row 1 declares `top = nil`, Word's
+    // collapsed border model still reserves that shared border band on row 1.
+    use wordcraft_doc::props::{Border, Borders};
+    let make = |with_bot_border: bool| {
+        let mut t = wordcraft_doc::Table::new(2, 2, 300.0);
+        for r in &mut t.rows {
+            for c in &mut r.cells {
+                c.props.margins = Some([0.0; 4]);
+                c.blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Cell", Default::default()))];
+            }
+        }
+        if with_bot_border {
+            for c in &mut t.rows[0].cells {
+                c.props.borders = Some(Borders { top: Some(Border::default()), bottom: Some(Border::single(2.0)), ..Default::default() });
+            }
+            for c in &mut t.rows[1].cells {
+                c.props.borders = Some(Borders { top: Some(Border::default()), bottom: Some(Border::default()), ..Default::default() });
+            }
+        } else {
+            for r in &mut t.rows {
+                for c in &mut r.cells {
+                    c.props.borders = Some(Borders { top: Some(Border::default()), bottom: Some(Border::default()), ..Default::default() });
+                }
+            }
+        }
+        let mut d = Document::new();
+        d.body = vec![wordcraft_doc::Block::Table(t).into()];
+        let l = lay(&d);
+        l.pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Lines { path, y, .. } if path.0 == [0, 1, 0, 0] => Some(*y),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let dy = make(true) - make(false);
+    assert!((dy - 2.0).abs() < 0.05, "expected +2.0pt collapsed border band on row 1, got {dy}");
+}
+
+#[test]
+fn justified_shrink_uses_word_2013_quarter_limit_and_penalty() {
+    // Regression test for Word 2013+ (compatMode 15) justified line breaking:
+    // A line overflowing by ~21.6% of its space width fits when the unshrunk break would stretch
+    // far more (> 2x), matching Word's 25% shrink limit instead of stopping at 20%.
+    use wordcraft_doc::props::{Align, CharProps, ParaProps};
+    let line = "Euclidean-distance A* routing on metric walkway graphs, discrete YOLOv8n crowd";
+    let mut d = Document::new();
+    d.settings.compat_mode = 15;
+    d.last_section.page_w = 612.0;
+    (d.last_section.margin_left, d.last_section.margin_right, d.last_section.gutter) = (108.0, 72.0, 0.0);
+    let mut p = wordcraft_doc::Paragraph::with_text(
+        line,
+        CharProps { font: Some("Arial".into()), size: Some(12.0), ..Default::default() },
+    );
+    p.props = ParaProps { align: Some(Align::Justify), ..Default::default() };
+    d.body = vec![wordcraft_doc::para_block(p)];
+    let lines_15: usize = lay(&d).pages[0]
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Lines { story: StoryRef::Body, l0, l1, .. } => Some(l1 - l0),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(lines_15, 1, "Word 2013 mode should fit 21.6% compressed justified line on 1 line");
+    d.settings.compat_mode = 14;
+    let lines_14: usize = lay(&d).pages[0]
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Lines { story: StoryRef::Body, l0, l1, .. } => Some(l1 - l0),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(lines_14, 2, "Word 2010 mode must not shrink justified spaces");
+}
+
+#[test]
+fn split_row_moves_whole_row_when_overflowing_cells_keep_nothing() {
+    // Regression test (measured in Word): a splittable row whose 1-line cell ("19") fits above
+    // the page bottom while its 2-line widow-controlled neighbour cannot split 1-and-1 moves
+    // intact to the next page rather than stranding "19" alone on page 1.
+    use wordcraft_doc::props::{CharProps, ParaProps};
+    let mut d = Document::from_text("Filler");
+    if let Some(wordcraft_doc::Block::Para(p)) = d.body.first_mut().map(Arc::make_mut) {
+        p.props.space_before = Some(605.0);
+        p.props.space_after = Some(0.0);
+    }
+    let mut t = wordcraft_doc::Table::new(1, 2, 160.0);
+    t.grid = vec![40.0, 120.0];
+    t.props.fixed = true;
+    t.props.cell_margins = Some([0.0, 2.0, 0.0, 2.0]);
+    let mk = |s: &str| {
+        let mut p = wordcraft_doc::Paragraph::with_text(s, CharProps { font: Some("Arial".into()), size: Some(10.0), ..Default::default() });
+        p.props = ParaProps { space_after: Some(10.0), widow_control: Some(true), ..Default::default() };
+        wordcraft_doc::para_block(p)
+    };
+    t.rows[0].cells[0].blocks = vec![mk("19")];
+    t.rows[0].cells[1].blocks = vec![mk("Final thesis revision and proofreading")];
+    d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
+    let l = lay(&d);
+    assert_eq!(l.pages.len(), 2, "row should move to page 2");
+    // Neither cell of row 0 may be stranded on page 1.
+    let cells_on_p1 = l.pages[0].items.iter().filter(|it| matches!(it, Placed::Cell { .. })).count();
+    assert_eq!(cells_on_p1, 0, "expected whole row on page 2, found {cells_on_p1} cells stranded on page 1");
+}

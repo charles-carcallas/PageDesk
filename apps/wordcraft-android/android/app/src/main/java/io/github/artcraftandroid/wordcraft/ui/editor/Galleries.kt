@@ -181,7 +181,7 @@ private fun TwoColumns(a: String, b: String) {
 
 /** A letter page with blue guides where its margins are (two facing pages for mirrored ones). */
 @Composable
-private fun MarginIcon(m: List<Float>, mirrored: Boolean) {
+internal fun MarginIcon(m: List<Float>, mirrored: Boolean) {
     val line = WordColors.OnStrip
     val guide = WordColors.AccentLight
     Canvas(Modifier.size(if (mirrored) 46.dp else 32.dp, 43.dp)) {
@@ -206,7 +206,7 @@ private fun MarginIcon(m: List<Float>, mirrored: Boolean) {
 
 /** A page outline in its paper's proportions, bigger for bigger paper. */
 @Composable
-private fun PaperIcon(w: Float, h: Float) {
+internal fun PaperIcon(w: Float, h: Float) {
     val line = WordColors.OnStrip
     val hDp = minOf(43f, h / 72f * 3f)
     val wDp = hDp * w / h

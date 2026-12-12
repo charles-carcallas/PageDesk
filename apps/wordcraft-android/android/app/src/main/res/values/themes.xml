@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- the start screen's light surface, so nothing flashes before the first frame -->
-    <color name="window_background">#FFFFFFFF</color>
-    <!-- WordCraft blue, the app icon's field (assets/app-icon/wordcraft.svg) -->
-    <color name="ic_launcher_background">#FF3B5BDB</color>
+    <!-- PageDesk start screen light surface, so nothing flashes before the first frame -->
+    <color name="window_background">#FFF3F5F9</color>
+    <!-- PageDesk (Desk Suite) royal blue -->
+    <color name="ic_launcher_background">#FF1B5EC9</color>
 
     <style name="Theme.WordCraft" parent="android:Theme.Material.Light.NoActionBar">
         <item name="android:windowBackground">@color/window_background</item>

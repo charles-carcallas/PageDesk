@@ -4,7 +4,7 @@ import java.io.File
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** A document opened before, as the landing page's Recent list shows it. */
+/** A document opened before, as the landing page's Recent & Favorites lists show it. */
 data class RecentFile(
     /** Where it was opened from: a `content://` URI the app may read again. */
     val uri: String,
@@ -13,6 +13,8 @@ data class RecentFile(
     val opened: Long,
     /** Where it lives, in a few words (the provider's or folder's name). */
     val place: String,
+    /** Whether the user starred this document under Favorites. */
+    val favorite: Boolean = false,
 )
 
 /**
@@ -24,7 +26,13 @@ class RecentFiles(private val file: File) {
 
     fun list(): List<RecentFile> = synchronized(lock) { read() }
 
-    fun touch(entry: RecentFile) = synchronized(lock) { write(listOf(entry) + read().filter { it.uri != entry.uri }) }
+    fun touch(entry: RecentFile) = synchronized(lock) { write(applyTouch(read(), entry)) }
+
+    fun toggleFavorite(uri: String): List<RecentFile> = synchronized(lock) {
+        val updated = applyToggleFavorite(read(), uri)
+        write(updated)
+        updated
+    }
 
     fun remove(uri: String) = synchronized(lock) { write(read().filter { it.uri != uri }) }
 
@@ -39,6 +47,7 @@ class RecentFiles(private val file: File) {
                     name = o.optString("name", "Document.docx"),
                     opened = o.optLong("opened"),
                     place = o.optString("place"),
+                    favorite = o.optBoolean("favorite", false),
                 )
             }
         }.getOrDefault(emptyList())
@@ -46,7 +55,16 @@ class RecentFiles(private val file: File) {
 
     private fun write(list: List<RecentFile>) {
         val a = JSONArray()
-        for (r in list.take(MAX)) a.put(JSONObject().put("uri", r.uri).put("name", r.name).put("opened", r.opened).put("place", r.place))
+        for (r in list.take(MAX)) {
+            a.put(
+                JSONObject()
+                    .put("uri", r.uri)
+                    .put("name", r.name)
+                    .put("opened", r.opened)
+                    .put("place", r.place)
+                    .put("favorite", r.favorite),
+            )
+        }
         runCatching {
             val tmp = File(file.parentFile, "${file.name}.tmp")
             tmp.writeText(a.toString())
@@ -56,6 +74,16 @@ class RecentFiles(private val file: File) {
 
     companion object {
         const val MAX = 50
+
+        /** Insert or bump [entry] to the front, preserving any existing favorite star. */
+        internal fun applyTouch(existing: List<RecentFile>, entry: RecentFile): List<RecentFile> {
+            val wasFavorite = existing.firstOrNull { it.uri == entry.uri }?.favorite ?: entry.favorite
+            return (listOf(entry.copy(favorite = wasFavorite)) + existing.filter { it.uri != entry.uri }).take(MAX)
+        }
+
+        /** Flip the favorite star on [uri] while keeping list order intact. */
+        internal fun applyToggleFavorite(existing: List<RecentFile>, uri: String): List<RecentFile> =
+            existing.map { if (it.uri == uri) it.copy(favorite = !it.favorite) else it }
 
         /** A short name for where [uri] lives: the provider (Downloads, Drive…) or "This device". */
         fun placeOf(uri: android.net.Uri): String = when (uri.authority) {

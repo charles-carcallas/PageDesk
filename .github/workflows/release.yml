@@ -82,8 +82,8 @@ jobs:
           fi
 
       # one APK per ABI (each about half the size of one holding both): 64-bit ARM for most
-      # phones (wordcraft-android-<version>.apk), 32-bit ARM for older and low-end ones
-      # (wordcraft-android-<version>-armeabi-v7a.apk)
+      # phones (pagedesk-<version>.apk), 32-bit ARM for older and low-end ones
+      # (pagedesk-<version>-armeabi-v7a.apk)
       - name: Build
         working-directory: apps/wordcraft-android/android
         env:
@@ -96,7 +96,7 @@ jobs:
           for abi in arm64-v8a armeabi-v7a; do
             ./gradlew assembleRelease "-Pwordcraft.abis=$abi" "-Pwordcraft.version=$VERSION" --no-daemon
             suffix=""; [ "$abi" = arm64-v8a ] || suffix="-$abi"
-            cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/dist/wordcraft-android-$VERSION$suffix.apk"
+            cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/dist/pagedesk-$VERSION$suffix.apk"
           done
 
       - name: APK

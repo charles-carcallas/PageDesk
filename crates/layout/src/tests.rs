@@ -7000,8 +7000,22 @@ fn space_after_may_overflow_the_bottom_margin_without_notes() {
         let l = lay(&d);
         let bottom_margin = d.last_section.page_h - d.last_section.margin_bottom;
         let (pieces, _) = para_pieces(&l, t);
-        let &(_, _, _, bottom) = pieces.last().unwrap();
-        assert!(bottom <= bottom_margin + 0.01, "before {before}: {bottom}");
+        let &(page, l0, l1, bottom) = pieces.last().unwrap();
+        let fit_bottom = l.pages[page]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Lines { story: StoryRef::Body, path, para, l0: a, l1: b, y, .. }
+                    if path.0 == [t as u32] && *a == l0 && *b == l1 =>
+                {
+                    let f = para.lines.get(*a)?;
+                    let last = para.lines.get(b.checked_sub(1)?)?;
+                    Some(*y + last.top + last.fit_height - f.top)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(fit_bottom <= bottom_margin + 0.01, "before {before}: fit={fit_bottom} box={bottom}");
         if bottom > bottom_margin - 6.0 {
             tight += 1;
         }

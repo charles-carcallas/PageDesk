@@ -84,4 +84,57 @@ class DocumentViewportTest {
         val caret = v.onPage(2, 100f, 700f)
         assertTrue(caret.y >= 0f && caret.y + 14f * v.scale <= 2000f)
     }
+
+    @Test
+    fun revealNeverOverscrollsTightViewport() {
+        // Simulate phone / landscape tablet with keyboard + floating toolbar leaving only 180px
+        val v = DocumentViewport(pad = 5f, gap = 12f, startScale = 4.44f, hundred = 4.44f).apply {
+            setView(2560f, 180f)
+            setPages(List(5) { letter })
+        }
+        // Bottom margin (160px) + top margin (48px) + line height (~62px) > viewH (180px)
+        v.reveal(1, 72f, 72f, 14f, margin = 48f, bottomMargin = 160f, preferTopOfPage = true)
+        val caretTop = v.onPage(1, 72f, 72f).y
+        val caretBottom = v.onPage(1, 72f, 72f + 14f).y
+        assertTrue("First line top must never be overscrolled above viewport: $caretTop", caretTop >= -0.5f)
+        assertTrue("First line bottom must stay within viewport: $caretBottom", caretBottom <= 180.5f)
+    }
+
+    @Test
+    fun forwardPageTransitionFramesFirstLineInUpperViewport() {
+        // Landscape tablet with keyboard open (~500px document viewport) at 100% (4.44 px/pt)
+        val v = DocumentViewport(pad = 5f, gap = 12f, startScale = 4.44f, hundred = 4.44f).apply {
+            setView(2560f, 500f)
+            setPages(List(4) { letter })
+        }
+        // Start scrolled near the bottom of Page 0
+        v.reveal(0, 72f, 700f, 14f, margin = 48f, bottomMargin = 48f)
+        // Cross forward onto line 1 of Page 1 (y = 72pt)
+        v.reveal(1, 72f, 72f, 14f, margin = 48f, bottomMargin = 48f, preferTopOfPage = true)
+        val caretTop = v.onPage(1, 72f, 72f).y
+        val caretBottom = v.onPage(1, 72f, 72f + 14f).y
+        assertTrue("Line 1 of next page should have comfortable top clearance: $caretTop", caretTop >= 47f)
+        assertTrue("Line 1 of next page should sit in upper half of viewport, not shoved to bottom: $caretTop", caretTop <= 250f)
+        assertTrue("Line 1 bottom must be inside viewport: $caretBottom", caretBottom <= 500f)
+    }
+
+    @Test
+    fun scrollbarHelpersAndPrimaryVisiblePageTrackScrolling() {
+        val v = DocumentViewport(pad = 5f, gap = 12f, startScale = 4.44f, hundred = 4.44f).apply {
+            setView(2560f, 1000f)
+            setPages(List(10) { letter })
+        }
+        assertTrue(v.canScrollVertically)
+        assertTrue(v.canScrollHorizontally)
+        assertEquals(0, v.primaryVisiblePage())
+        assertTrue(v.isCaretVisible(0, 72f, 14f))
+
+        v.scrollToFraction(0.5f)
+        val midPage = v.primaryVisiblePage()
+        assertTrue("Scrolling halfway should advance visible page: $midPage", midPage in 3..6)
+        assertTrue("Page 0 caret is no longer visible after scrolling down", !v.isCaretVisible(0, 72f, 14f))
+
+        v.scrollToFractionX(1f)
+        assertEquals(1f, v.scrollFractionX, 0.01f)
+    }
 }

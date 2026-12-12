@@ -708,6 +708,13 @@ pub fn system_font_dirs() -> Vec<std::path::PathBuf> {
     if cfg!(target_arch = "wasm32") {
         return dirs;
     }
+    if let Some(override_dir) = std::env::var_os("WORDCRAFT_FONT_DIR") {
+        let p = std::path::PathBuf::from(override_dir);
+        if !p.as_os_str().is_empty() {
+            dirs.push(p);
+        }
+        return dirs;
+    }
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     if cfg!(target_os = "macos") {
         dirs.extend(["/System/Library/Fonts", "/Library/Fonts"].map(Into::into));
