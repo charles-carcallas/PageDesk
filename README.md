@@ -6,7 +6,11 @@
 ![Rust engine](https://img.shields.io/badge/engine-Rust-b45309)
 [![MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-475569)](#credits--license)
 
-PageDesk is the offline-first word processor in Desk Suite. Designed for Android tablets, it pairs a Kotlin and Jetpack Compose interface with a Rust engine that lays out and renders documents on your device.
+**PageDesk is built for Android tablets.** It brings a desktop-style writing workflow to large screens, with offline editing and a focus on preserving Microsoft Word layout and DOCX pagination.
+
+On a tablet, the Home screen puts a navigation rail, folders and recent documents side by side. In the editor, the ribbon keeps formatting tools in reach, the live ruler and optional gridlines help you align content, and a persistent status bar shows page, section and word counts alongside zoom controls. On phones, PageDesk switches to a compact layout.
+
+PageDesk is the word processor in Desk Suite. Its Kotlin and Jetpack Compose interface works with a Rust engine that lays out and renders documents on your device.
 
 ## Working with documents
 
